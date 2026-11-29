@@ -152,6 +152,8 @@ class ParticleSolver(_SearchAgent):
         beta=2.0,
         rescue_rounds=2,
         move_params=None,
+        full_candidates=False,
+        top_k=32,
     ):
         super().__init__(dictionary, known_cipher)
         self.guess_table = WordTable(sorted(dictionary.guesses, key=lambda w: (len(w), w)))
@@ -166,6 +168,13 @@ class ParticleSolver(_SearchAgent):
         self.min_support = min_support
         self.beta = beta
         self.rescue_rounds = rescue_rounds
+        # full_candidates: score probes on every turn (also before a commit) and
+        # keep the candidate set (top_k probes by utility plus the top_k
+        # hypothesised words) in last_decision["cands"] / ["ctx"]. The decision
+        # rule is unchanged; only the random stream differs. Used to record
+        # demonstrations for the reranker (mystic_wordle/rerank.py).
+        self.full_candidates = full_candidates
+        self.top_k = top_k
 
     def reset(self, obs, seed):
         self._start(obs, seed, self.n_particles, self.beta)
@@ -242,13 +251,15 @@ class ParticleSolver(_SearchAgent):
             p_solve.pop(g, None)
 
         best_word, best_p = max(p_solve.items(), key=lambda kv: kv[1], default=(None, 0.0))
-        confident = best_p >= self.commit and self._well_supported()
+        well = self._well_supported()
+        confident = best_p >= self.commit and well
         decision = {
             "support": int(len(s.D) if s.known else s.consistent().sum()),
             "complete": bool(getattr(self, "complete", False)),
             "marginals": self._marginals(words, h_w, unsolved),
         }
-        if best_word is not None and (confident or obs["budget_left"] <= len(unsolved)):
+        go_solve = best_word is not None and (confident or obs["budget_left"] <= len(unsolved))
+        if go_solve and not self.full_candidates:
             decision.update(mode="commit" if confident else "forced", guess=best_word, p_solve=round(best_p, 4),
                             top=[[w, round(p, 4)] for w, p in sorted(p_solve.items(), key=lambda kv: -kv[1])[:5]])
             self.last_decision = decision
@@ -265,11 +276,52 @@ class ParticleSolver(_SearchAgent):
         util = H + self.kappa * bonus
         order = np.argsort(-util, kind="stable")  # stable: ties break like argmax
         best = int(order[0])
-        decision.update(mode="probe", guess=gt.words[cand[best]], entropy=round(float(H[best]), 4),
-                        p_solve=round(float(bonus[best]), 4),
-                        top=[[gt.words[cand[i]], round(float(H[i]), 4), round(float(bonus[i]), 4)] for i in order[:5]])
+
+        if go_solve:
+            decision.update(mode="commit" if confident else "forced", guess=best_word, p_solve=round(best_p, 4),
+                            top=[[w, round(p, 4)] for w, p in sorted(p_solve.items(), key=lambda kv: -kv[1])[:5]])
+            expert = best_word
+        else:
+            decision.update(mode="probe", guess=gt.words[cand[best]], entropy=round(float(H[best]), 4),
+                            p_solve=round(float(bonus[best]), 4),
+                            top=[[gt.words[cand[i]], round(float(H[i]), 4), round(float(bonus[i]), 4)]
+                                 for i in order[:5]])
+            expert = gt.words[cand[best]]
+        if self.full_candidates:
+            cands, ctx = self._candidate_set(obs, cand, H, bonus, order, p_solve, unsolved, decision, well)
+            decision["cands"], decision["ctx"] = cands, ctx
+            guess = self._select(expert, cands, ctx)
+            if guess != expert:
+                decision.update(expert_guess=expert, guess=guess)
+            self.last_decision = decision
+            return guess
         self.last_decision = decision
-        return gt.words[cand[best]]
+        return expert
+
+    def _candidate_set(self, obs, cand, H, bonus, order, p_solve, unsolved, decision, well):
+        """Top-k probes by utility plus the top-k hypothesised words: [[word, entropy, p_solve], ...]."""
+        gt = self.guess_table
+        pos = {int(cand[i]): i for i in range(len(cand))}
+        out, seen = [], set()
+        for i in order[:self.top_k]:
+            w = gt.words[cand[i]]
+            out.append([w, round(float(H[i]), 4), round(float(bonus[i]), 4)])
+            seen.add(w)
+        for w, p in sorted(p_solve.items(), key=lambda kv: -kv[1])[:self.top_k]:
+            if w in seen:
+                continue
+            k = pos.get(gt.index.get(w, -1))
+            out.append([w, round(float(H[k]), 4) if k is not None else 0.0, round(float(p), 4)])
+            seen.add(w)
+        s = self.search
+        ctx = {"n": int(obs["n"]), "budget_left": int(obs["budget_left"]), "budget_total": int(obs["budget_total"]),
+               "unsolved": len(unsolved), "turn": len(obs["history"]), "complete": decision["complete"],
+               "support": decision["support"], "particles": int(len(s.D)), "well_supported": bool(well)}
+        return out, ctx
+
+    def _select(self, expert, cands, ctx):
+        """Hook for learned agents: pick a guess from the candidate set. Default: the expert's rule."""
+        return expert
 
     def _marginals(self, words, h_w, unsolved, k=5):
         """Top-k posterior words per unsolved target (target index -> [[word, prob], ...])."""

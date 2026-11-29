@@ -32,7 +32,7 @@ from mystic_wordle.baselines.exact import ExactSolver, alternative_exists  # noq
 from mystic_wordle.baselines.search import WordTable  # noqa: E402
 
 AGENTS = {"random": RandomGuesser, "consistent": ConsistentGuesser, "particle": ParticleSolver,
-          "exact": ExactSolver}
+          "exact": ExactSolver, "bc": None, "rerank": None}  # bc, rerank: learned agents, imported on use (need torch)
 SEED_STRIDE = 1_000_003  # seed = seed_base + n * SEED_STRIDE + game index
 
 
@@ -56,6 +56,14 @@ def _init(cfg):
     for name in cfg["agents"]:
         kwargs = {} if name == "random" else {"known_cipher": known}
         kwargs.update(cfg["agent_kwargs"].get(name, {}))
+        if name == "bc":
+            from mystic_wordle.clone import CloneAgent
+            agents[name] = CloneAgent(d, **kwargs)
+            continue
+        if name == "rerank":
+            from mystic_wordle.rerank import RerankAgent
+            agents[name] = RerankAgent(d, **kwargs)
+            continue
         agents[name] = AGENTS[name](d, **kwargs)
     _W["agents"] = agents
     _W["cfg"] = cfg
