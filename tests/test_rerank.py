@@ -71,3 +71,18 @@ def test_training_examples_round_trip(small_dict, tmp_path):
     lg, good = train_rerank.logits_of(make_policy(hidden=8, layers=1), ex)
     assert lg.shape[0] == len(ex) and good.any(1).all()
     assert torch.isfinite(train_rerank.nll(lg, good)).all()
+
+
+def test_rl_sampling_agent_records_endgame_turns(small_dict, tmp_path):
+    import train_rl
+
+    path = tmp_path / "r.pt"
+    torch.save({"model": make_policy(hidden=8, layers=1).state_dict(),
+                "model_kwargs": {"hidden": 8, "layers": 1}}, path)
+    agent = train_rl.SamplingRerank(small_dict, str(path), cp_seconds=2)
+    agent.tau, agent.focus_slack, agent.rng = 3.0, 99, np.random.default_rng(0)
+    env = WordleEnv(small_dict)
+    decisions, state = play_recording(agent, env, 5, 4)
+    assert len(agent.trace) == len(decisions)  # every turn is an endgame turn at focus_slack=99
+    assert all(x.shape[1] == FEAT_DIM and 0 <= a < x.shape[0] for x, a, _ in agent.trace)
+    assert len(state.history) == len({h.guess for h in state.history})
