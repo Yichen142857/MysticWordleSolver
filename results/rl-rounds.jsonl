@@ -1,0 +1,12 @@
+{"round": 0, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.8281, "mean_return": 6.7467, "sampled_turns": 1066, "deviations": 106, "pg_loss": -0.0768, "bc_loss": 0.0006, "minutes": 13.4}
+{"round": 1, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.8672, "mean_return": 7.0648, "sampled_turns": 1112, "deviations": 122, "pg_loss": -0.0503, "bc_loss": 0.0002, "minutes": 15.0}
+{"round": 2, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.8516, "mean_return": 6.9006, "sampled_turns": 1101, "deviations": 128, "pg_loss": -0.0547, "bc_loss": 0.0003, "minutes": 13.5}
+{"round": 3, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.8516, "mean_return": 7.0441, "sampled_turns": 1056, "deviations": 84, "pg_loss": -0.0334, "bc_loss": 0.0059, "minutes": 12.3}
+{"round": 4, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.9141, "mean_return": 7.2839, "sampled_turns": 977, "deviations": 68, "pg_loss": -0.0751, "bc_loss": 0.0273, "minutes": 11.4}
+{"round": 5, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.9141, "mean_return": 7.2048, "sampled_turns": 1054, "deviations": 50, "pg_loss": 0.0045, "bc_loss": 0.0003, "minutes": 14.6}
+{"round": 6, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.9062, "mean_return": 7.2102, "sampled_turns": 1115, "deviations": 72, "pg_loss": 0.0131, "bc_loss": 0.0239, "minutes": 12.7}
+{"round": 7, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.8359, "mean_return": 6.9706, "sampled_turns": 1109, "deviations": 78, "pg_loss": 0.017, "bc_loss": 0.0255, "minutes": 13.1}
+{"round": 8, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.8828, "mean_return": 7.148, "sampled_turns": 1165, "deviations": 53, "pg_loss": -0.0074, "bc_loss": 0.0009, "minutes": 14.2}
+{"round": 9, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.8281, "mean_return": 6.9067, "sampled_turns": 1104, "deviations": 61, "pg_loss": -0.084, "bc_loss": 0.0008, "minutes": 12.9}
+{"round": 10, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.8594, "mean_return": 7.0161, "sampled_turns": 1151, "deviations": 82, "pg_loss": -0.0268, "bc_loss": 0.0012, "minutes": 12.7}
+{"round": 11, "episodes": 128, "errors": 0, "games_paired": 64, "win_rate": 0.8125, "mean_return": 6.8114, "sampled_turns": 1043, "deviations": 68, "pg_loss": -0.0125, "bc_loss": 0.0167, "minutes": 13.1}

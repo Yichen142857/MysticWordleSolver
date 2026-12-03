@@ -98,6 +98,7 @@ Solves dominate: one solve is worth 50 guesses. Rejections are free in budget, s
    - Curriculum: identity cipher, small N, smaller dictionary, and larger budget first.
    - Fine-tune with PPO. Mask already-guessed words.
    - Try an LM-based policy later. This is where rejections and R_max matter.
+   - **Done (2026-12-01), differently from this plan:** behavior cloning over the whole dictionary failed, so the learned agent became a reranker over the exact solver's candidates, trained by cloning and then fine-tuned with REINFORCE instead of PPO. DAgger, the curriculum and the LM policy were not tried. Details in section 10, "Learned model".
 7. **Evaluate and ablate:** sections 8 and 9.
 8. **Write-up.**
 
@@ -126,14 +127,14 @@ The core difficulty is cipher inference. Track it separately from target identif
 
 - N uniform over {4..8}, one cipher per game.
 - R_max = 20.
-- Budget B(N) = N + 16: the exact solver wins 84% of games (50 games per N, test pool), with room for a learned agent above and learning signal below.
+- Budget B(N) = N + 16: the exact solver wins 84% of games (50 games per N, test pool, 10 s of CP-SAT per turn), with room for a learned agent above and learning signal below. With 25 s per turn, the setting of every learned-model comparison, it wins 90% (224/250 on both val and test).
 - Data: Zipf ≥ 3.0 targets, 80/10/10 pools per length (seed 0, frozen), equal length weights (section 5).
 
-**Open:** none blocking. Choices for the learned model (architecture, training budget) are part of plan step 6.
+**Open:** none blocking. The learned model (plan step 6) is done. Remaining: the ablations in the table above (identity cipher is done for the exact solver and the reranker) and the write-up.
 
 ## 10. Code
 
-Status: plan steps 1–5 are done: spec, data (final and frozen), environment, solvability and budget study, and algorithmic baselines. The game's budget is B = N + 16. The tests pass (84). Next is the learned model (step 6). Results and next steps are below.
+Status: plan steps 1–6 are done: spec, data (final and frozen), environment, solvability and budget study, algorithmic baselines, and the learned model. The game's budget is B = N + 16. The tests pass (91). Next are the ablations and the write-up (steps 7–8). Results and next steps are below.
 
 ```
 data/
@@ -149,6 +150,9 @@ scripts/
   evaluate.py             paired evaluation of the baselines (section 8 metrics)
   identifiability.py      post-hoc identifiability checks on saved results, at any guess count
   run_budget.sh           budget run on half the machine (resumable), e.g. `scripts/run_budget.sh 16 50 exact`
+  train_bc.py             trains the plain behavioral clone on exact-solver demos
+  train_rerank.py         trains the candidate reranker on exact-solver demos (recorded with full_candidates)
+  train_rl.py             REINFORCE (RLOO) fine-tune of the reranker on endgame turns
 mystic_wordle/
   scoring.py    score(guess, ciphered_target) -> Feedback(green, yellow)
   cipher.py     Cipher, CipherSampler (modes: random / identity / fixed)
@@ -159,11 +163,17 @@ mystic_wordle/
     search.py   CipherSearch: particles, SMC update, candidate queries; WordTable
     kernels.py  numba kernels: constraint checks, search moves, feedback entropy
     exact.py    CP-SAT game model, ExactSolver, alternative_exists (identifiability)
-tests/          pytest suite (section 6, plus kernel-vs-reference and agent tests)
+  clone.py      plain behavioral clone: letter-feature word encoder + GRU over turns (needs torch)
+  rerank.py     RerankAgent: exact-solver belief + learned pick among its candidates (needs torch)
+tests/          pytest suite (section 6, plus kernel-vs-reference, agent and learned-model tests)
 results/
   budget20/     B = N + 20 study: 20 games per N, exact + particle, identifiability checks
   budget16/     B = N + 16 confirmation: 50 games per N, exact solver
+  val-*.jsonl, test-*.jsonl     learned-model comparison runs (exact, rerank, bc, RL), 25 s CP-SAT
+  val-summary-2026-11-30.md, test-summary-2026-12-01.md, rl-summary-2026-12-01.md   their tables
 ```
+
+Checkpoints (`checkpoints/`) and demonstrations (`results/demos/`) are git-ignored and are not in the repository.
 
 Final settings: see section 5 (data) and section 2 (rules: B = N + 16, R_max = 20).
 
@@ -324,21 +334,66 @@ Run with `scripts/run_budget.sh 16 50 exact` (macOS, 2 processes, 4 h 42 m). Raw
 2. **With the cipher, the exact solver plays well and the particle solver does not.** The exact solver wins 84% at N + 16 and 85–100% at N + 20, with about 85% of the targets' cipher letters right. The particle solver wins none, because approximate particles never keep up with the posterior.
 3. **Difficulty is roughly flat in N once the budget is written as N + e.** Exact solver at N + 16 (direct run): 84%. Pooled estimates: about 12% at N + 10, 36% at N + 12, 65% at N + 14.
 4. **Inference, not just information, still limits play.** The particle solver's guesses often pin the targets down by guess 12, yet it solves almost nothing. The exact solver's losses come mostly from CP-SAT timeouts at larger N.
+5. **A learned policy matches the exact solver only when the solver does the inference.** Cloning over the whole dictionary wins nothing, even without the cipher. A reranker over the solver's candidates plays as well as the solver (no significant gap), and RL fine-tuning did not improve it. See "Learned model" below.
 
 ### Decision: B(N) = N + 16
 
 The exact solver wins 84%. That leaves room above for a learned agent to beat it, and room below for a weaker agent to still get learning signal. This resolves the target-solve-rate item in section 9.
 
+### Learned model (plan step 6)
+
+Three learned agents, all trained on exact-solver demonstrations from the **train** pool (500 games, seed base 100000), tuned on **val**, and reported on **test**. Every comparison row uses the same seeds, B = N + 16, and 25 s of CP-SAT per turn (`cp_seconds=25`), on one c7a.16xlarge. CP-SAT's limit is wall-clock time, so a slower CPU gives a weaker expert: the default 10 s won only 17% on a Graviton machine.
+
+1. **Plain behavioral clone** (`clone.py`, `scripts/train_bc.py`). Letter features for each word through a shared MLP, a GRU over past turns, and a dot-product score for every one of the 120k guesses, trained by cross-entropy to the expert's guess. **It does not learn.** It wins 0/250 games on val and 0/250 on test, with 5 of 1,500 test targets solved, and it also wins 0/50 with the identity cipher, where both search baselines win every game. The expert's commits need the one word that fits every constraint, and its probes come from a random 1,000-word sample, so there is no stable word to copy. It stays in the results as the negative baseline.
+2. **Shortlist reranker** (`rerank.py`, `scripts/train_rerank.py`). The exact solver still does all the inference. Each turn it proposes its top 32 probes by utility and its top 32 hypothesised words (41 candidates on average), each with its feedback entropy and P(solve). A small per-candidate MLP (two hidden layers; size set by `--hidden`) scores each candidate from those numbers and the turn context, and a softmax over the list is trained by cross-entropy to the expert's pick. Candidates the expert's rule cannot tell apart from its pick (equal P(solve), which covers about two thirds of commits) count as correct. It agrees with the expert on 99.9% of held-out decisions.
+3. **RL fine-tune of the reranker** (`scripts/train_rl.py`). REINFORCE with a leave-one-out baseline (RLOO). It samples only on endgame turns (budget left − unsolved ≤ 6, temperature 3) and adds 0.5 × the cloning loss. It ran 12 rounds of 64 train-pool games × 2 rollouts, 3.4 h on 64 cores, about $11. The training curve is flat. The rows in `results/{val,test}-rl.jsonl` say `"agent": "rerank"`, but they come from the RL checkpoint (round 11).
+
+Wins out of 50 games per N, random cipher:
+
+| pool | agent | N=4 | N=5 | N=6 | N=7 | N=8 | total |
+|---|---|---|---|---|---|---|---|
+| val | exact | 48 | 42 | 43 | 45 | 46 | 224 (90%) |
+| val | rerank | 45 | 42 | 45 | 45 | 46 | 223 (89%) |
+| val | RL | 42 | 42 | 43 | 41 | 47 | 215 (86%) |
+| val | plain clone | 0 | 0 | 0 | 0 | 0 | 0 |
+| test | exact | 44 | 44 | 46 | 43 | 47 | 224 (90%) |
+| test | rerank | 43 | 39 | 42 | 44 | 47 | 215 (86%) |
+| test | RL | 43 | 40 | 42 | 45 | 48 | 218 (87%) |
+| test | plain clone | 0 | 0 | 0 | 0 | 0 | 0 |
+
+- **Identity cipher (20 games per N):** exact and rerank both win 100/100 on val and on test.
+- **No significant differences.** Paired sign tests on the games only one agent won:
+  - rerank vs exact on test: 12 vs 21, p = 0.16.
+  - rerank vs exact on val + test: 438 vs 448 of 500, p = 0.23.
+  - RL vs rerank on val + test: 33 vs 38, p = 0.64.
+  - RL vs exact on val + test: 30 vs 45, p = 0.11.
+- **Where the reranker loses.** 27 of its 35 lost test games ended one target short (exact: 15 of 26), so its misses are mostly in commit timing near the end of the budget. RL was aimed at exactly this, and did not fix it.
+- **Caveats for the write-up:**
+  - The reranker is not a standalone policy. It runs the full exact solver every turn, so it costs the same ~5 minutes per game.
+  - Recording candidates (`full_candidates=True`) also changes the solver's random stream, and CP-SAT's time limit adds run-to-run noise. Since the reranker almost always picks what the expert would, most of the gap to `exact` is that noise. A cleaner control would run `exact` with `full_candidates=True` and the default `_select`.
+  - The plan's DAgger, curriculum and PPO were not tried. REINFORCE was used instead of PPO.
+
+Full tables: `results/val-summary-2026-11-30.md`, `results/test-summary-2026-12-01.md`, `results/rl-summary-2026-12-01.md`.
+
+```
+python scripts/evaluate.py --agents exact --cipher random --n 4 5 6 7 8 --games 100 --split train --seed-base 100000 \
+    --record-decisions --agent-kwargs '{"exact": {"full_candidates": true, "cp_seconds": 25}}' \
+    --out results/demos/train-exact25.jsonl                    # demonstrations with candidate sets
+python scripts/train_rerank.py results/demos/train-exact25.jsonl --out checkpoints/rerank.pt   # minutes on a CPU
+python scripts/evaluate.py --agents rerank --cipher random --n 4 5 6 7 8 --games 50 --split test \
+    --agent-kwargs '{"rerank": {"checkpoint": "checkpoints/rerank.pt", "cp_seconds": 25}}'
+python scripts/train_rl.py --init checkpoints/rerank.pt --demos results/demos/train-exact25.jsonl \
+    --rounds 12 --seeds 64 --k 2 --workers 64 --out-dir checkpoints/rl
+```
+
 ### Next steps
 
-1. **Learned model (plan step 6).**
-   - Encode the observation, and score the 120k-word dictionary through letter features.
-   - Generate exact-solver demonstrations on the **train** pool with `--record-decisions`. That costs about 2.3 core-minutes per game, so 1,000 games is about 40 core-hours, or about 20 hours on half of an 8-core Mac. Store them under `results/demos/`, which git ignores.
-   - Train by behaviour cloning, then DAgger and PPO, with a curriculum: identity cipher → partial cipher → full cipher.
-   - Make tuning decisions on the **val** pool.
-2. **Optional: stronger reference solver.** Give CP-SAT more time on turns where no particle is consistent. This targets the 9 search-failure losses. It changes the reference, so rerun the 50-game confirmation if it is adopted.
-3. **Final evaluation (after step 6):** all methods on the same seeds on the **test** pool, more games per N, plus an identity-cipher reference at N + 16. Report wall-clock cost per game next to win rates.
-4. **CP-SAT crash (macOS / Python 3.14, ortools 9.15.6755):** `GameModel.solve` retries without hints and otherwise treats the turn as a timeout. Recurrences are logged in `turn_stats[*].solver_errors`.
+1. **Ablations (section 9):** match-total-only feedback, a fixed cipher across games, per-position colors, varying N and budget. The identity cipher is done for the exact solver and the reranker.
+2. **Optional: stronger reference solver.** Give CP-SAT more time on turns where no particle is consistent. This targets the search-failure losses. It changes the reference, so rerun the comparison if it is adopted.
+3. **Optional: a working RL step.** It would need many more games, more rollouts per game (k = 8), and a reward closer to the decision (targets solved by the end, not the win bonus). That is days of 64-core compute.
+4. **Write-up (plan step 8).** Report wall-clock cost per game next to win rates.
+5. **Store the checkpoints and demos** somewhere the group can reach. They are git-ignored, and `rerank.pt` is 86 KB.
+6. **CP-SAT crash (macOS / Python 3.14, ortools 9.15.6755):** `GameModel.solve` retries without hints and otherwise treats the turn as a timeout. Recurrences are logged in `turn_stats[*].solver_errors`.
 
 ### Repository hygiene
 
