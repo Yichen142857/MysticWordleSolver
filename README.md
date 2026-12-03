@@ -406,13 +406,17 @@ On the same 250 val games:
 
 **On test, v7 wins 244/250 (97.6%), against 224/250 before.** A game takes about 10 minutes instead of 5. Details, the ablation and the remaining losses: `results/v7-summary-2026-12-03.md`.
 
-The learned-model rows above still use the old solver. Retraining the reranker on v7 demonstrations is in progress.
+The learned-model rows above use the old solver. The reranker was then retrained on 300 v7 games and agrees with v7 on 100% of held-out decisions:
+- val: 244/250 (97.6%)
+- test: 239/250 (95.6%)
+
+Neither gap to v7 is significant (sign test p = 1.00 and 0.23). The checkpoint is `checkpoints/rerank-v7.pt`.
 
 ### Next steps
 
 1. **Ablations (section 9):** match-total-only feedback, a fixed cipher across games, per-position colors, varying N and budget. The identity cipher is done for the exact solver and the reranker.
 2. **Done: stronger reference solver (v7).** See above.
-   - Still to do: rerun the learned-model comparison on v7.
+   - The reranker has been retrained and evaluated on v7.
    - The remaining losses suggest an endgame rule that starts committing earlier when the posterior is spread.
 3. **Optional: a working RL step.** It would need many more games, more rollouts per game (k = 8), and a reward closer to the decision (targets solved by the end, not the win bonus). That is days of 64-core compute.
 4. **Write-up (plan step 8).** Report wall-clock cost per game next to win rates.
