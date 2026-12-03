@@ -122,11 +122,11 @@ def test_solver_exception_retries_without_hints(small_dict, monkeypatch):
     real = GameModel._run
     calls = []
 
-    def flaky(self, seconds, seed):
+    def flaky(self, seconds, seed, workers=None):
         calls.append(seed)
         if len(calls) == 1:
             raise IndexError("absl::btree_map::at")
-        return real(self, seconds, seed)
+        return real(self, seconds, seed, workers)
 
     monkeypatch.setattr(GameModel, "_run", flaky)
     status, d, words = model.solve(30, 0)
@@ -135,7 +135,7 @@ def test_solver_exception_retries_without_hints(small_dict, monkeypatch):
 
 
 def test_exact_solver_survives_a_broken_cp_sat(tiny_dict, monkeypatch):
-    def broken(self, seconds, seed):
+    def broken(self, seconds, seed, workers=None):
         raise IndexError("absl::btree_map::at")
 
     monkeypatch.setattr(GameModel, "_run", broken)
@@ -178,3 +178,36 @@ def test_evaluate_records_decisions(tmp_path):
     assert row["budget"] == 4 + 16
     assert len(row["decisions"]) == len(row["guess_list"])
     assert all(d["guess"] == g for d, g in zip(row["decisions"], row["guess_list"]))
+
+
+def test_strict_support_needs_min_support_particles(tiny_dict):
+    """A pool holding one consistent decoder is not enough to commit early."""
+    env = WordleEnv(tiny_dict)
+    obs, _ = env.reset(0, n=4)
+    for strict, expect in ((False, True), (True, False)):
+        agent = ExactSolver(tiny_dict, cp_seconds=1, strict_support=strict)
+        agent.reset(obs, 0)
+        agent._keep([0])  # one particle in the pool
+        agent.search.v[:] = 0  # make it consistent
+        agent.complete = False
+        assert agent._well_supported() is expect
+
+
+def test_boost_gives_cp_sat_more_time_and_workers(tiny_dict, monkeypatch):
+    seen = []
+    real = GameModel._run
+
+    def spy(self, seconds, seed, workers=None):
+        seen.append((seconds, workers))
+        return real(self, seconds, seed, workers)
+
+    monkeypatch.setattr(GameModel, "_run", spy)
+    env = WordleEnv(tiny_dict)
+    # No repair: new feedback breaks every particle, so some turn starts with none consistent.
+    agent = ExactSolver(tiny_dict, cp_seconds=1, boost_seconds=2, boost_workers=2, repair_moves=0)
+    for seed in range(4):
+        run(agent, env, seed, 4)
+        if any(w == 2 for _, w in seen):
+            break
+    boosted = [s for s, w in seen if w == 2]
+    assert boosted and max(boosted) > 1.5  # extra time beyond cp_seconds on a boosted solve
