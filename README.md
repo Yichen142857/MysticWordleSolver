@@ -127,14 +127,14 @@ The core difficulty is cipher inference. Track it separately from target identif
 
 - N uniform over {4..8}, one cipher per game.
 - R_max = 20.
-- Budget B(N) = N + 16: the exact solver wins 84% of games (50 games per N, test pool, 10 s of CP-SAT per turn), with room for a learned agent above and learning signal below. With 25 s per turn, the setting of every learned-model comparison, it wins 90% (224/250 on both val and test).
+- Budget B(N) = N + 16: the exact solver wins 84% of games (50 games per N, test pool, 10 s of CP-SAT per turn), with room for a learned agent above and learning signal below. With 25 s per turn, the setting of every learned-model comparison, it wins 90% (224/250 on both val and test). The stronger v7 solver (2026-12-03, see "Stronger exact solver" in section 10) wins about 97% at the same budget: 96.8% on val and 97.0% on test, pooled over two runs of the same games.
 - Data: Zipf ≥ 3.0 targets, 80/10/10 pools per length (seed 0, frozen), equal length weights (section 5).
 
 **Open:** none blocking. The learned model (plan step 6) is done. Remaining: the ablations in the table above (identity cipher is done for the exact solver and the reranker) and the write-up.
 
 ## 10. Code
 
-Status: plan steps 1–6 are done: spec, data (final and frozen), environment, solvability and budget study, algorithmic baselines, and the learned model. The game's budget is B = N + 16. The tests pass (91). Next are the ablations and the write-up (steps 7–8). Results and next steps are below.
+Status: plan steps 1–6 are done: spec, data (final and frozen), environment, solvability and budget study, algorithmic baselines, and the learned model. The game's budget is B = N + 16. The tests pass (93). On 2026-12-03 the exact solver got three opt-in fixes (v7) and now wins about 97% on val and test (two runs pooled), up from 90%. Next are the ablations and the write-up (steps 7–8). Results and next steps are below.
 
 ```
 data/
@@ -335,6 +335,7 @@ Run with `scripts/run_budget.sh 16 50 exact` (macOS, 2 processes, 4 h 42 m). Raw
 3. **Difficulty is roughly flat in N once the budget is written as N + e.** Exact solver at N + 16 (direct run): 84%. Pooled estimates: about 12% at N + 10, 36% at N + 12, 65% at N + 14.
 4. **Inference, not just information, still limits play.** The particle solver's guesses often pin the targets down by guess 12, yet it solves almost nothing. The exact solver's losses come mostly from CP-SAT timeouts at larger N.
 5. **A learned policy matches the exact solver only when the solver does the inference.** Cloning over the whole dictionary wins nothing, even without the cipher. A reranker over the solver's candidates plays as well as the solver (no significant gap), and RL fine-tuning did not improve it. See "Learned model" below.
+6. **Most of the remaining losses were search failures, not missing information.** Fixing an early-commit bug, scoring probes on more hypotheses, and giving CP-SAT 60 s instead of 25 s on turns where no decoder fits raised the exact solver from 90% to about 97% (v7, two runs pooled). See "Stronger exact solver" below.
 
 ### Decision: B(N) = N + 16
 
@@ -386,10 +387,48 @@ python scripts/train_rl.py --init checkpoints/rerank.pt --demos results/demos/tr
     --rounds 12 --seeds 64 --k 2 --workers 64 --out-dir checkpoints/rl
 ```
 
+### Stronger exact solver (v7, 2026-12-03)
+
+`ExactSolver` has three opt-in settings. Their defaults keep the reported baseline unchanged.
+
+- **`strict_support`** fixes a bug. A pool that CP-SAT had filled with a single decoder counted as well supported, so the solver committed at P(solve) = 1 and could guess wrong.
+- **`n_hypotheses=4096`, `n_probes=10000`** (were 256 and 1000). The probe entropy is computed over the sampled hypotheses, so with 256 samples it cannot exceed 8 bits, and many probes tied at that cap.
+- **`boost_seconds=35`** gives CP-SAT 60 s instead of 25 s on turns where no particle is consistent. This was the largest single gain.
+
+On the same 250 val games:
+
+| version | val wins |
+|---|---|
+| rerun of the old solver | 86.8% |
+| commit fix + more hypotheses and probes (v3) | 92.4% |
+| v3 + boost (v6) | 96.8% |
+| v7 (all three, larger probe settings) | 98.0%, p < 0.001 against v3 |
+
+**On test, v7 wins 244/250 (97.6%), against 224/250 before.** A game takes about 10 minutes instead of 5. Details, the ablation and the remaining losses: `results/v7-summary-2026-12-03.md`.
+
+The learned-model rows above use the old solver. The reranker was then retrained on 300 v7 games and agrees with v7 on 100% of held-out decisions:
+- val: 244/250 (97.6%)
+- test: 239/250 (95.6%)
+
+Neither gap to v7 is significant (sign test p = 1.00 and 0.23). The checkpoint is `checkpoints/rerank-v7.pt`.
+
+**Repeat run (2026-12-03).** All four v7 runs were repeated on the same seeds, settings and instance type:
+
+| | run 1 | run 2 | games that flipped (only run 2 won / only run 1 won) | pooled, 95% CI |
+|---|---|---|---|---|
+| exact, val | 98.0% | 95.6% | 3 / 9, p = 0.15 | 96.8% (94.9–98.0) |
+| exact, test | 97.6% | 96.4% | 3 / 6, p = 0.51 | 97.0% (95.1–98.2) |
+| reranker, val | 97.6% | 96.4% | 5 / 8, p = 0.58 | 97.0% (95.1–98.2) |
+| reranker, test | 95.6% | 96.4% | 6 / 4, p = 0.75 | 96.0% (93.9–97.4) |
+
+No run-to-run difference is significant. Over all 1,000 games each, v7 wins 96.9% (95.6–97.8) and the reranker 96.5% (95.2–97.5). Every run stays between 95.6% and 98.0%, and the first run's 98% was the high end. Most losses do not repeat: exact v7 lost 26 different games across the two runs (val and test), and only 5 of them in both runs. CP-SAT's wall-clock limit makes the rest depend on timing. Raw rows: `results/*-v7-r2.jsonl`.
+
 ### Next steps
 
 1. **Ablations (section 9):** match-total-only feedback, a fixed cipher across games, per-position colors, varying N and budget. The identity cipher is done for the exact solver and the reranker.
-2. **Optional: stronger reference solver.** Give CP-SAT more time on turns where no particle is consistent. This targets the search-failure losses. It changes the reference, so rerun the comparison if it is adopted.
+2. **Done: stronger reference solver (v7).** See above.
+   - The reranker has been retrained and evaluated on v7.
+   - The remaining losses suggest an endgame rule that starts committing earlier when the posterior is spread.
 3. **Optional: a working RL step.** It would need many more games, more rollouts per game (k = 8), and a reward closer to the decision (targets solved by the end, not the win bonus). That is days of 64-core compute.
 4. **Write-up (plan step 8).** Report wall-clock cost per game next to win rates.
 5. **Store the checkpoints and demos** somewhere the group can reach. They are git-ignored, and `rerank.pt` is 86 KB.

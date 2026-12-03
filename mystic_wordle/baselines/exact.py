@@ -141,7 +141,7 @@ class GameModel:
             if local.size:
                 self.m.AddHint(self.w[i], int(local[0]))
 
-    def solve(self, seconds, seed):
+    def solve(self, seconds, seed, workers=None):
         """-> (status, decoder, words); status is "found", "infeasible", "timeout" or "error".
 
         CP-SAT has been seen to raise an internal error on some models
@@ -152,12 +152,12 @@ class GameModel:
         """
         t0 = time.time()
         try:
-            st, solver = self._run(seconds, seed)
+            st, solver = self._run(seconds, seed, workers)
         except Exception as e:  # noqa: BLE001 - CP-SAT raises plain runtime errors
             self.errors.append(f"{type(e).__name__}: {e}")
             self.m.ClearHints()
             try:
-                st, solver = self._run(seconds - (time.time() - t0), seed + 1)
+                st, solver = self._run(seconds - (time.time() - t0), seed + 1, workers)
             except Exception as e2:  # noqa: BLE001
                 self.errors.append(f"retry {type(e2).__name__}: {e2}")
                 return "error", None, None
@@ -171,10 +171,12 @@ class GameModel:
             return "infeasible", None, None
         return "timeout", None, None
 
-    def _run(self, seconds, seed):
+    def _run(self, seconds, seed, workers=None):
         solver = cp_model.CpSolver()
         for k, v in CP_PARAMS.items():
             setattr(solver.parameters, k, v)
+        if workers:
+            solver.parameters.num_workers = workers
         solver.parameters.max_time_in_seconds = max(0.05, seconds)
         solver.parameters.random_seed = seed
         return solver.Solve(self.m), solver
@@ -189,6 +191,11 @@ class ExactSolver(ParticleSolver):
     spawn_copies, spawn_moves: after the CP-SAT phase, each consistent particle
         is copied and moved locally; copies that stay consistent and are new
         become particles. This is cheap, so it fills out each mode CP-SAT finds.
+    strict_support: commit to a word early (P(solve) >= commit) only with complete
+        coverage or at least `min_support` consistent particles. Off by default
+        (the reported baseline); see _well_supported.
+    boost_workers, boost_seconds: on a turn where no particle is consistent,
+        run CP-SAT with this many workers and this many extra seconds (0 = off).
     `self.complete` is True on turns where the pool provably covers every
     consistent word tuple.
     """
@@ -196,9 +203,12 @@ class ExactSolver(ParticleSolver):
     name = "exact"
 
     def __init__(self, dictionary, known_cipher=None, cp_seconds=10.0, max_particles=64, repair_moves=20,
-                 spawn_copies=2, spawn_moves=10, **kw):
+                 spawn_copies=2, spawn_moves=10, strict_support=False, boost_workers=0, boost_seconds=0.0, **kw):
         kw.setdefault("n_particles", 16)
         super().__init__(dictionary, known_cipher, **kw)
+        self.strict_support = strict_support
+        self.boost_workers = boost_workers
+        self.boost_seconds = boost_seconds
         self.cp_seconds = cp_seconds
         self.max_particles = max_particles
         self.repair_moves = repair_moves
@@ -285,13 +295,23 @@ class ExactSolver(ParticleSolver):
                 for p in range(len(s.D)):
                     model.cut(p)
             deadline = t0 + self.cp_seconds
+            boosted = False
             while len(s.D) < self.max_particles or not s.consistent().any():
                 left = deadline - time.time()
                 if left <= 0:
                     break
+                workers = None
+                if not s.consistent().any() and (self.boost_workers or self.boost_seconds):
+                    # No decoder fits yet: probes chosen now would rest on broken
+                    # particles, so spend extra effort on this one search.
+                    workers = self.boost_workers or None
+                    if not boosted:
+                        deadline += self.boost_seconds
+                        left += self.boost_seconds
+                        boosted = True
                 h = int(self.rng.integers(len(s.D)))
                 model.hint(s.D[h], s.T[h])
-                status, d, words = model.solve(left, int(self.rng.integers(2 ** 31)))
+                status, d, words = model.solve(left, int(self.rng.integers(2 ** 31)), workers)
                 solves += 1
                 if status == "infeasible":
                     self.complete = True
@@ -318,7 +338,14 @@ class ExactSolver(ParticleSolver):
 
     def _well_supported(self):
         # With complete coverage the posterior support is known, so trust it.
-        return self.complete or super()._well_supported()
+        if self.complete:
+            return True
+        if self.strict_support and not self.search.known:
+            # The base rule accepts min(min_support, pool size) particles, so a
+            # pool that CP-SAT filled with one decoder before the deadline
+            # counts as well supported and commits at P(solve) = 1.
+            return int(self.search.consistent().sum()) >= self.min_support
+        return super()._well_supported()
 
 
 def alternative_exists(table, obs, targets, seconds=60.0, seed=0):
