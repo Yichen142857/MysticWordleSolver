@@ -204,3 +204,12 @@ def test_full_dictionary_smoke():
         while not term:
             obs, _, term, *_ = env.step(guesses[rng.integers(len(guesses))])
         assert obs["budget_left"] == 0 or env.state.won
+
+
+def test_budget_tracks(small):
+    from mystic_wordle import BUDGET_TRACKS, default_budget
+    assert BUDGET_TRACKS == {"standard": 16, "hard": 12}
+    assert default_budget(4) == 20 and default_budget(4, "hard") == 16
+    env = WordleEnv(small, budget_fn=lambda n: default_budget(n, "hard"))
+    obs, _ = env.reset(0, n=8)
+    assert obs["budget_total"] == 8 + 12

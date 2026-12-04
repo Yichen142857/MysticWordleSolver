@@ -125,6 +125,7 @@ def test_manifest_checksums_and_coverage():
     man = json.loads((DATA / "manifest.json").read_text())
     assert man["settings"]["target_zipf_threshold"] == 3.0
     assert man["game_rules"]["budget"] == "N + 16"
+    assert man["game_rules"]["budget_tracks"] == {"standard": "N + 16", "hard": "N + 12"}
     assert sum(man["counts"][f"{k}_pool"]["total"] for k in ("train", "val", "test")) == man["counts"]["target_list"]["total"]
 
 

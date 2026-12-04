@@ -122,11 +122,11 @@ def test_solver_exception_retries_without_hints(small_dict, monkeypatch):
     real = GameModel._run
     calls = []
 
-    def flaky(self, seconds, seed, workers=None):
+    def flaky(self, seconds, seed, workers=None, det=None):
         calls.append(seed)
         if len(calls) == 1:
             raise IndexError("absl::btree_map::at")
-        return real(self, seconds, seed, workers)
+        return real(self, seconds, seed, workers, det)
 
     monkeypatch.setattr(GameModel, "_run", flaky)
     status, d, words = model.solve(30, 0)
@@ -135,7 +135,7 @@ def test_solver_exception_retries_without_hints(small_dict, monkeypatch):
 
 
 def test_exact_solver_survives_a_broken_cp_sat(tiny_dict, monkeypatch):
-    def broken(self, seconds, seed, workers=None):
+    def broken(self, seconds, seed, workers=None, det=None):
         raise IndexError("absl::btree_map::at")
 
     monkeypatch.setattr(GameModel, "_run", broken)
@@ -197,9 +197,9 @@ def test_boost_gives_cp_sat_more_time_and_workers(tiny_dict, monkeypatch):
     seen = []
     real = GameModel._run
 
-    def spy(self, seconds, seed, workers=None):
+    def spy(self, seconds, seed, workers=None, det=None):
         seen.append((seconds, workers))
-        return real(self, seconds, seed, workers)
+        return real(self, seconds, seed, workers, det)
 
     monkeypatch.setattr(GameModel, "_run", spy)
     env = WordleEnv(tiny_dict)
@@ -211,3 +211,49 @@ def test_boost_gives_cp_sat_more_time_and_workers(tiny_dict, monkeypatch):
             break
     boosted = [s for s, w in seen if w == 2]
     assert boosted and max(boosted) > 1.5  # extra time beyond cp_seconds on a boosted solve
+
+
+def test_presets_and_overrides(tiny_dict):
+    from mystic_wordle.baselines.exact import PRESETS
+    a = ExactSolver(tiny_dict, preset="v7")
+    assert (a.cp_seconds, a.strict_support, a.n_hypotheses, a.n_probes, a.boost_seconds) == (
+        25.0, True, 4096, 10000, 35.0)
+    b = ExactSolver(tiny_dict, preset="v7", cp_det=10.0, n_probes=500)
+    assert b.cp_det == 10.0 and b.n_probes == 500 and b.cp_seconds == PRESETS["v7"]["cp_seconds"]
+    with pytest.raises(ValueError):
+        ExactSolver(tiny_dict, preset="v99")
+    with pytest.raises(ValueError):
+        ExactSolver(tiny_dict, cp_det=5.0, boost_workers=2)
+
+
+def test_fixed_work_budget_is_reproducible(small_dict):
+    """With cp_det set, the same seed plays the same game, and no turn exceeds its budget."""
+    def play():
+        env = WordleEnv(small_dict)
+        agent = ExactSolver(small_dict, preset="v7", cp_det=1.0, boost_det=1.0, n_hypotheses=256, n_probes=500)
+        won, guesses = run(agent, env, 5, 4)
+        return guesses, [t.get("cp_det") for t in agent.stats], agent.stats
+    g1, d1, stats = play()
+    g2, d2, _ = play()
+    assert g1 == g2 and d1 == d2
+    assert all(t["cp_det"] <= 2.0 + 0.1 for t in stats if "cp_det" in t)  # 1 + 1 boost, small overshoot
+    assert not any(t.get("wall_capped") for t in stats)
+
+
+def test_evaluate_hard_track_and_provenance(tmp_path):
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    out = tmp_path / "h.jsonl"
+    subprocess.run([sys.executable, str(root / "scripts" / "evaluate.py"), "--agents", "consistent",
+                    "--cipher", "identity", "--n", "4", "--games", "1", "--track", "hard", "--label", "cons-test",
+                    "--agent-kwargs", '{"consistent": {"moves_per_round": 50}}', "--out", str(out)],
+                   check=True, capture_output=True, cwd=root)
+    row = json.loads(out.read_text().splitlines()[0])
+    assert row["budget"] == 4 + 12 and row["track"] == "hard" and row["label"] == "cons-test"
+    assert row["agent_kwargs"] == {"moves_per_round": 50}
+    summary = subprocess.run([sys.executable, str(root / "scripts" / "evaluate.py"), "--summarize", str(out)],
+                             check=True, capture_output=True, text=True, cwd=root).stdout
+    assert "| cons-test | identity | N+12 | 4 |" in summary and "Win rate by budget" in summary

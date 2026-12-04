@@ -9,7 +9,9 @@ Equivalent view: since a bijection preserves matches, `score(g, c(t)) = score(c�
 ## 2. Rules
 
 - **Targets:** N distinct words from the target list (section 5), N uniform over {4..8}.
-- **Budget:** B(N) = N + 16, set by the budget study (section 10). The exact-constraint solver wins about 84% of games at this budget, about the same for every N.
+- **Budget:** two tracks, `BUDGET_TRACKS` in `mystic_wordle/game.py`:
+  - **Standard, B(N) = N + 16**, set by the budget study (section 10). The exact solver wins 84% at 10 s of CP-SAT per turn, and v7 about 97%.
+  - **Hard, B(N) = N + 12**, chosen on 2026-12-03 on the val pool from v7 alone, before any model was trained or tuned against it. v7 wins about 69% (estimated), leaving room for a better policy. Use `evaluate.py --track hard`.
 - **Cipher:** uniform permutation of a–z, one per game, shared by all targets. Applied to **targets only**. Applying it to guesses too would cancel its effect on feedback.
 - **Valid guess:** word in the guess dictionary, length 5–10, lowercase a–z. Test-pool words are allowed.
 - **Invalid guess:** rejected. No feedback, no budget cost, not in history. Logged.
@@ -134,7 +136,7 @@ The core difficulty is cipher inference. Track it separately from target identif
 
 ## 10. Code
 
-Status: plan steps 1–6 are done: spec, data (final and frozen), environment, solvability and budget study, algorithmic baselines, and the learned model. The game's budget is B = N + 16. The tests pass (93). On 2026-12-03 the exact solver got three opt-in fixes (v7) and now wins about 97% on val and test (two runs pooled), up from 90%. Next are the ablations and the write-up (steps 7–8). Results and next steps are below.
+Status: plan steps 1–6 are done: spec, data (final and frozen), environment, solvability and budget study, algorithmic baselines, and the learned model. The game's budget is B = N + 16 (standard track), plus a hard track at N + 12. The tests pass (97). On 2026-12-03 the exact solver got three opt-in fixes (v7) and now wins about 97% on val and test (two runs pooled), up from 90%. Next are the ablations and the write-up (steps 7–8). Results and next steps are below.
 
 ```
 data/
@@ -148,7 +150,8 @@ scripts/
   build_dictionary.py     rebuilds words.tsv and by_length/ (needs `wordfreq`)
   freeze_data.py          writes/verifies data/splits and manifest.json (--check)
   evaluate.py             paired evaluation of the baselines (section 8 metrics)
-  identifiability.py      post-hoc identifiability checks on saved results, at any guess count
+  identifiability.py      post-hoc identifiability checks on saved results, at any guess count (--workers, --det-time)
+  calibrate_cpsat.py      measures CP-SAT work per second and prints fixed-work budgets matching v7's 25 s / 60 s
   run_budget.sh           budget run on half the machine (resumable), e.g. `scripts/run_budget.sh 16 50 exact`
   train_bc.py             trains the plain behavioral clone on exact-solver demos
   train_rerank.py         trains the candidate reranker on exact-solver demos (recorded with full_candidates)
@@ -423,14 +426,48 @@ Neither gap to v7 is significant (sign test p = 1.00 and 0.23). The checkpoint i
 
 No run-to-run difference is significant. Over all 1,000 games each, v7 wins 96.9% (95.6–97.8) and the reranker 96.5% (95.2–97.5). Every run stays between 95.6% and 98.0%, and the first run's 98% was the high end. Most losses do not repeat: exact v7 lost 26 different games across the two runs (val and test), and only 5 of them in both runs. CP-SAT's wall-clock limit makes the rest depend on timing. Raw rows: `results/*-v7-r2.jsonl`.
 
+### Hard track (B = N + 12) and fixed-work CP-SAT budgets (2026-12-03)
+
+**Why a hard track.** At N + 16 v7 wins about 97%, and run-to-run noise is ±1–2 points, so a better model could not show a measurable gain. v7 also ignores the budget, apart from forcing solves at the very end. When guesses are scarce, budget-aware probe choice and commit timing are what a learned policy could improve. N + 16 stays the standard track. Both tracks and the full win-rate-by-budget curve are reported for every method.
+
+**How N + 12 was chosen.** On the val pool, from v7 alone, before any model was trained against it. The figures are the share of v7's games won within N + e guesses (both runs, 500 games per pool):
+
+| Budget | N+10 | N+11 | N+12 | N+13 | N+14 | N+16 |
+|---|---|---|---|---|---|---|
+| v7, val | 32% | 52% | 69% | 79% | 86% | 97% |
+| v7, test | 31% | 51% | 68% | 80% | 88% | 97% |
+
+At N + 12 the per-N range is 51–80%, with small N hardest. A direct v7 run at N + 12 confirms the estimate (commands below).
+
+**Fixed-work budgets.** v7's CP-SAT limits are wall-clock seconds, so the same games give 95.6–98.0% from run to run, and results shift between machines. With `cp_det` set, each turn's CP-SAT budget is counted in CP-SAT deterministic time, a machine-independent work count, instead (`boost_det` adds the boost). With one worker and fixed seeds, a game is then played identically on any machine; `tests/test_exact.py` checks this. `scripts/calibrate_cpsat.py` converts v7's 25 s / 60 s into work units on the calibration machine. Measured rates:
+- this repo's CI sandbox: about 1.29 units per second, so 25 s ≈ 32 units;
+- the c7a.16xlarge used for the v7 runs: to be measured.
+
+A wall-clock safety cap (`wall_cap`, 600 s per turn) remains. If it is ever hit, the turn records `wall_capped`.
+
+**Other changes:**
+- `--track standard|hard`, a `--label` per configuration, and the solver settings stored in every row (`agent_kwargs`), so different settings are never pooled.
+- The summary groups by budget and prints the win-rate-by-budget curve (N+8 … the run's budget, per N plus pooled).
+- `identifiability.py --workers N --det-time X`.
+- `ExactSolver(preset="v7")`.
+- Every turn records `cp_det` and `cp_wall`.
+
+**Runs to do (on the cloud machine, val pool):**
+1. Calibrate: `python scripts/calibrate_cpsat.py --n 4 6 8 --games 2 --turns 12 --workers 6`.
+2. v7 with fixed-work budgets, standard track: it should land near the timed v7's 97%, which confirms the calibration kept its strength.
+3. The same at the hard track (N + 12): the direct confirmation of the 69% estimate.
+4. Identifiability after 8, 10 and 12 guesses on the hard-track games: the share whose targets are pinned down by guess 12 bounds what any agent can be sure to win at N + 12.
+
 ### Next steps
 
-1. **Ablations (section 9):** match-total-only feedback, a fixed cipher across games, per-position colors, varying N and budget. The identity cipher is done for the exact solver and the reranker.
-2. **Done: stronger reference solver (v7).** See above.
-   - The reranker has been retrained and evaluated on v7.
-   - The remaining losses suggest an endgame rule that starts committing earlier when the posterior is spread.
-3. **Optional: a working RL step.** It would need many more games, more rollouts per game (k = 8), and a reward closer to the decision (targets solved by the end, not the win bonus). That is days of 64-core compute.
-4. **Write-up (plan step 8).** Report wall-clock cost per game next to win rates.
+1. **Hard-track runs (above):** calibrate the fixed-work budgets, run v7 at both tracks with them, and run the identifiability check at 8/10/12 guesses. Record the numbers here.
+2. **Ablations (section 9), on both tracks with fixed-work budgets:** match-total-only feedback, a fixed cipher across games, per-position colors, varying N and budget. The identity cipher is done for the exact solver and the reranker at N + 16.
+3. **A learned agent with a real edge at N + 12.** Either:
+   - budget-aware RL on top of v7's belief, where commit and probe timing matter far more than at N + 16. It needs many games, more rollouts per game (k = 8), and a reward closer to the decision; or
+   - a standalone belief model, compared with v7 at equal compute.
+
+   An endgame rule that commits earlier when the posterior is spread (from the v7 loss analysis) is a cheap hand-written baseline for the same decisions.
+4. **Write-up (plan step 8).** Report compute per game (deterministic units or wall-clock seconds) next to win rates.
 5. **Store the checkpoints and demos** somewhere the group can reach. They are git-ignored, and `rerank.pt` is 86 KB.
 6. **CP-SAT crash (macOS / Python 3.14, ortools 9.15.6755):** `GameModel.solve` retries without hints and otherwise treats the turn as a timeout. Recurrences are logged in `turn_stats[*].solver_errors`.
 

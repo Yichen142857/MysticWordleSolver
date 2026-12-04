@@ -26,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from mystic_wordle import Cipher, CipherSampler, Dictionary, TargetSampler, WordleEnv  # noqa: E402
+from mystic_wordle import BUDGET_TRACKS, Cipher, CipherSampler, Dictionary, TargetSampler, WordleEnv  # noqa: E402
 from mystic_wordle.baselines import ConsistentGuesser, ParticleSolver, RandomGuesser  # noqa: E402
 from mystic_wordle.baselines.exact import ExactSolver, alternative_exists  # noqa: E402
 from mystic_wordle.baselines.search import WordTable  # noqa: E402
@@ -49,7 +49,7 @@ def _init(cfg):
     d = Dictionary.load(zipf_threshold=cfg["zipf"])
     pool = d.target_pool(cfg["split"], seed=cfg["split_seed"])
     mode = cfg["cipher"]
-    extra = cfg.get("budget_extra", 16)
+    extra = cfg.get("budget_extra", BUDGET_TRACKS["standard"])
     _W["env"] = WordleEnv(d, TargetSampler(pool), CipherSampler(mode), budget_fn=lambda n: n + extra)
     known = Cipher.identity() if mode == "identity" else None
     agents = {}
@@ -145,6 +145,10 @@ def _play(job):
         extra.update(identifiability(_W["table"], env, seed, n, extra["guess_list"], cfg["identifiability"]))
     if hasattr(agent, "stats"):
         extra["turn_stats"] = agent.stats
+    extra["track"] = cfg.get("track", "custom")
+    extra["agent_kwargs"] = cfg["agent_kwargs"].get(name, {})  # provenance: the settings this row was played with
+    if cfg.get("label"):
+        extra["label"] = cfg["label"]
     return {**extra,
         "agent": name, "cipher": cfg["cipher"], "n": n, "game": g, "seed": seed,
         "won": s.won, "solved": list(s.solved), "n_solved": sum(s.solved),
@@ -181,12 +185,14 @@ def mean_ci(xs, z: float = 1.96):
 def summarize(rows) -> str:
     errors = [r for r in rows if "error" in r]
     rows = [r for r in rows if "error" not in r]
-    groups = defaultdict(list)
+    for r in rows:  # display name: the run's --label if given, else the agent
+        r["agent"] = r.get("label") or r["agent"]
+    groups = defaultdict(list)  # games at different budgets are never pooled
     for r in rows:
-        groups[r["agent"], r["cipher"], r["n"]].append(r)
-    out = ["| agent | cipher | N | games | full solve (95% CI) | per-target solve (95% CI) | guesses used | rejections/game | final cipher acc | identified after B-N | identified at end | s/game |",
-           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
-    for (a, c, n), rs in sorted(groups.items()):
+        groups[r["agent"], r["cipher"], r["budget"] - r["n"], r["n"]].append(r)
+    out = ["| agent | cipher | budget | N | games | full solve (95% CI) | per-target solve (95% CI) | guesses used | rejections/game | final cipher acc | identified after B-N | identified at end | s/game |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for (a, c, e, n), rs in sorted(groups.items()):
         fs = wilson(sum(r["won"] for r in rs), len(rs))
         # Per-target rate: CI over games (targets within a game are correlated).
         pt = mean_ci([r["n_solved"] / r["n"] for r in rs])
@@ -205,45 +211,47 @@ def summarize(rows) -> str:
         id_txt = ident("alt_exists", True)
         acc = f"{sum(accs) / len(accs):.2f}" if accs else "-"
         sec = sum(r["seconds"] for r in rs) / len(rs)
-        out.append(f"| {a} | {c} | {n} | {len(rs)} | {fs[0]:.2f} ({fs[1]:.2f}-{fs[2]:.2f}) | "
+        out.append(f"| {a} | {c} | N+{e} | {n} | {len(rs)} | {fs[0]:.2f} ({fs[1]:.2f}-{fs[2]:.2f}) | "
                    f"{pt[0]:.2f} ({pt[1]:.2f}-{pt[2]:.2f}) | {gu[0]:.1f} | {rej[0]:.1f} | {acc} | {id_probe} | {id_txt} | {sec:.0f} |")
 
     by_len = defaultdict(lambda: [0, 0])
     for r in rows:
         for L, ok in zip(r["target_lengths"], r["solved"]):
-            cell = by_len[r["agent"], r["cipher"], L]
+            cell = by_len[r["agent"], r["cipher"], r["budget"] - r["n"], L]
             cell[0] += ok
             cell[1] += 1
-    lengths = sorted({k[2] for k in by_len})
+    lengths = sorted({k[3] for k in by_len})
     out += ["", "Per-target solve rate by target length:", "",
-            "| agent | cipher | " + " | ".join(f"L={L}" for L in lengths) + " |",
-            "|---|---|" + "---|" * len(lengths)]
-    for a, c in sorted({k[:2] for k in by_len}):
+            "| agent | cipher | budget | " + " | ".join(f"L={L}" for L in lengths) + " |",
+            "|---|---|---|" + "---|" * len(lengths)]
+    for a, c, e in sorted({k[:3] for k in by_len}):
         cells = []
         for L in lengths:
-            k, m = by_len.get((a, c, L), (0, 0))
+            k, m = by_len.get((a, c, e, L), (0, 0))
             cells.append(f"{k / m:.2f} ({m})" if m else "-")
-        out.append(f"| {a} | {c} | " + " | ".join(cells) + " |")
-    # Win rate at smaller budgets, read off the guess counts of won games. The
+        out.append(f"| {a} | {c} | N+{e} | " + " | ".join(cells) + " |")
+
+    # Win-rate-by-budget curve, read off the guess counts of won games: the share
+    # of games won within N + e guesses, for every e up to the run's budget. The
     # agents only change behaviour when the budget left nears the number of
-    # unsolved targets, so this approximates (slightly underestimates) a rerun
-    # at that budget.
-    extras = sorted({e for (a, c, n), rs in groups.items() for r in rs
-                     for e in range(10, r["budget"] - n + 1, 2)})
-    if extras and any(max(r["budget"] for r in rs) - n > 10 for (a, c, n), rs in groups.items()):
-        out += ["", "Wins within a smaller budget B = N + e (from guess counts of won games):", "",
-                "| agent | cipher | N | games | " + " | ".join(f"e={e}" for e in extras) + " |",
-                "|---|---|---|---|" + "---|" * len(extras)]
-        for (a, c, n), rs in sorted(groups.items()):
-            cells = []
-            for e in extras:
-                if e > min(r["budget"] for r in rs) - n:
-                    cells.append("-")
-                    continue
-                k = sum(r["won"] and r["guesses"] <= n + e for r in rs)
-                p, lo, hi = wilson(k, len(rs))
-                cells.append(f"{p:.2f} ({lo:.2f}-{hi:.2f})")
-            out.append(f"| {a} | {c} | {n} | {len(rs)} | " + " | ".join(cells) + " |")
+    # unsolved targets, so this approximates a rerun at the smaller budget
+    # (a direct run at N + 16 matched the N + 20 estimate within 2 points).
+    max_e = max((e for (_, _, e, _) in groups), default=0)
+    curve = list(range(8, max_e + 1))
+    if curve:
+        out += ["", "Win rate by budget B = N + e (share of games won within N + e guesses):", "",
+                "| agent | cipher | run budget | N | games | " + " | ".join(f"N+{e}" for e in curve) + " |",
+                "|---|---|---|---|---|" + "---|" * len(curve)]
+        by_run = defaultdict(list)
+        for (a, c, e, n), rs in groups.items():
+            by_run[a, c, e].extend(rs)
+        for (a, c, e), rs_all in sorted(by_run.items()):
+            for n in sorted({r["n"] for r in rs_all}) + ["all"]:
+                rs = [r for r in rs_all if n == "all" or r["n"] == n]
+                cells = [f"{sum(r['won'] and r['guesses'] <= r['n'] + x for r in rs) / len(rs):.0%}" if x <= e else "-"
+                         for x in curve]
+                label = "**all**" if n == "all" else n
+                out.append(f"| {a} | {c} | N+{e} | {label} | {len(rs)} | " + " | ".join(cells) + " |")
     if errors:
         out += ["", f"{len(errors)} game(s) crashed and are excluded (rows with an 'error' field): "
                 + ", ".join(f"{r['agent']} n={r['n']} game={r['game']}" for r in errors)]
@@ -264,7 +272,10 @@ def main():
     ap.add_argument("--zipf", type=float, default=3.0)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--agent-kwargs", default="{}", help='JSON, e.g. \'{"particle": {"n_particles": 32}}\'')
-    ap.add_argument("--budget-extra", type=int, default=16, help="budget B = N + this (default 16, the game's rule)")
+    ap.add_argument("--track", choices=sorted(BUDGET_TRACKS), default="standard",
+                    help="budget track: standard = N + 16, hard = N + 12")
+    ap.add_argument("--budget-extra", type=int, default=None,
+                    help="custom budget B = N + this (overrides --track; rows are tagged track=custom)")
     ap.add_argument("--record-decisions", action="store_true",
                     help="store each turn's decision record (mode, guess, top alternatives, per-target "
                          "posterior top words) for imitation learning; rows get much larger")
@@ -272,6 +283,8 @@ def main():
                     help="after each lost game, ask CP-SAT (with this time limit) whether any word tuple "
                          "other than the true one fits all feedback")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--label", help="name shown in summaries instead of the agent (e.g. exact-v7-det); "
+                                    "use one label per configuration so different settings are never pooled")
     ap.add_argument("--resume", action="store_true",
                     help="append to --out, skipping games already in it (crashed games are retried)")
     ap.add_argument("--summarize", nargs="+", type=Path, help="only summarize these result files")
@@ -284,7 +297,10 @@ def main():
 
     cfg = {"agents": args.agents, "cipher": args.cipher, "seed_base": args.seed_base, "split": args.split,
            "split_seed": args.split_seed, "zipf": args.zipf, "agent_kwargs": json.loads(args.agent_kwargs),
-           "identifiability": args.identifiability, "budget_extra": args.budget_extra,
+           "identifiability": args.identifiability,
+           "budget_extra": args.budget_extra if args.budget_extra is not None else BUDGET_TRACKS[args.track],
+           "track": args.track if args.budget_extra in (None, BUDGET_TRACKS[args.track]) else "custom",
+           "label": args.label,
            "record_decisions": args.record_decisions}
     out = args.out or ROOT / "results" / f"{time.strftime('%Y%m%d-%H%M%S')}-{args.cipher}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -33,6 +33,10 @@
       8
     ],
     "budget": "N + 16",
+    "budget_tracks": {
+      "standard": "N + 16",
+      "hard": "N + 12"
+    },
     "max_rejections": 20
   },
   "counts": {

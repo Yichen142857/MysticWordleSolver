@@ -44,6 +44,15 @@ except ImportError:  # pragma: no cover
 
 CP_PARAMS = dict(num_workers=1, cp_model_probing_level=0, linearization_level=0)
 
+# Named ExactSolver settings. Explicit keyword arguments override a preset.
+#   v7: the stronger solver of 2026-12-03 (results/v7-summary-2026-12-03.md),
+#       wall-clock budgets: 25 s of CP-SAT per turn, 60 s on turns with no
+#       consistent particle. Add cp_det / boost_det (see calibrate_cpsat.py) to
+#       run it with fixed-work budgets instead.
+PRESETS = {
+    "v7": dict(cp_seconds=25.0, strict_support=True, n_hypotheses=4096, n_probes=10000, boost_seconds=35.0),
+}
+
 
 class GameModel:
     """CP-SAT model of all feedback so far. Build once per turn, add cuts, solve repeatedly."""
@@ -55,6 +64,8 @@ class GameModel:
         t = search.table
         m = self.m = cp_model.CpModel()
         self.errors: list[str] = []  # solver exceptions caught by solve()
+        self.det_used = 0.0   # CP-SAT deterministic time spent by solve() calls
+        self.wall_used = 0.0  # CP-SAT wall-clock time spent by solve() calls
         self.c = [m.NewIntVar(0, 25, f"c{x}") for x in range(26)]  # plaintext x -> cipher letter
         m.AddAllDifferent(self.c)
         self.w = []
@@ -141,8 +152,13 @@ class GameModel:
             if local.size:
                 self.m.AddHint(self.w[i], int(local[0]))
 
-    def solve(self, seconds, seed, workers=None):
+    def solve(self, seconds, seed, workers=None, det=None):
         """-> (status, decoder, words); status is "found", "infeasible", "timeout" or "error".
+
+        `seconds` is a wall-clock limit. With `det` set, the search also stops
+        after `det` units of CP-SAT deterministic time (a machine-independent
+        work count); with one worker and a fixed seed the result is then
+        reproducible, as long as the wall-clock limit is not reached first.
 
         CP-SAT has been seen to raise an internal error on some models
         (IndexError: absl::btree_map::at, ortools 9.15, macOS / Python 3.14),
@@ -152,15 +168,20 @@ class GameModel:
         """
         t0 = time.time()
         try:
-            st, solver = self._run(seconds, seed, workers)
+            st, solver = self._run(seconds, seed, workers, det)
         except Exception as e:  # noqa: BLE001 - CP-SAT raises plain runtime errors
             self.errors.append(f"{type(e).__name__}: {e}")
             self.m.ClearHints()
             try:
-                st, solver = self._run(seconds - (time.time() - t0), seed + 1, workers)
+                st, solver = self._run(seconds - (time.time() - t0), seed + 1, workers, det)
             except Exception as e2:  # noqa: BLE001
                 self.errors.append(f"retry {type(e2).__name__}: {e2}")
                 return "error", None, None
+        try:
+            self.det_used += float(solver.ResponseProto().deterministic_time)
+            self.wall_used += float(solver.WallTime())
+        except Exception:  # noqa: BLE001 - accounting only
+            pass
         if st in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             cipher = np.array([solver.Value(v) for v in self.c], dtype=np.int64)
             d = np.empty(26, dtype=np.int64)
@@ -171,13 +192,15 @@ class GameModel:
             return "infeasible", None, None
         return "timeout", None, None
 
-    def _run(self, seconds, seed, workers=None):
+    def _run(self, seconds, seed, workers=None, det=None):
         solver = cp_model.CpSolver()
         for k, v in CP_PARAMS.items():
             setattr(solver.parameters, k, v)
         if workers:
             solver.parameters.num_workers = workers
         solver.parameters.max_time_in_seconds = max(0.05, seconds)
+        if det is not None:
+            solver.parameters.max_deterministic_time = max(1e-3, det)
         solver.parameters.random_seed = seed
         return solver.Solve(self.m), solver
 
@@ -196,16 +219,39 @@ class ExactSolver(ParticleSolver):
         (the reported baseline); see _well_supported.
     boost_workers, boost_seconds: on a turn where no particle is consistent,
         run CP-SAT with this many workers and this many extra seconds (0 = off).
+    cp_det, boost_det: fixed-work budgets. When cp_det is set, each turn's
+        CP-SAT budget is cp_det units of deterministic time (plus boost_det on a
+        turn with no consistent particle) instead of cp_seconds / boost_seconds,
+        and the solver plays the same game identically on any machine.
+        wall_cap seconds per turn remains as a safety limit; if it is ever
+        reached, the turn records "wall_capped" and the run is no longer exactly
+        reproducible. Not combinable with boost_workers > 1 (multi-worker search
+        is not deterministic). See scripts/calibrate_cpsat.py.
+    preset: a name from PRESETS (e.g. "v7"); explicit arguments override it.
     `self.complete` is True on turns where the pool provably covers every
     consistent word tuple.
     """
 
     name = "exact"
 
-    def __init__(self, dictionary, known_cipher=None, cp_seconds=10.0, max_particles=64, repair_moves=20,
-                 spawn_copies=2, spawn_moves=10, strict_support=False, boost_workers=0, boost_seconds=0.0, **kw):
+    def __init__(self, dictionary, known_cipher=None, preset=None, **kw):
+        if preset is not None:
+            if preset not in PRESETS:
+                raise ValueError(f"unknown preset {preset!r}; known: {sorted(PRESETS)}")
+            kw = {**PRESETS[preset], **kw}
+        self.preset = preset
+        self._init(dictionary, known_cipher, **kw)
+
+    def _init(self, dictionary, known_cipher=None, cp_seconds=10.0, max_particles=64, repair_moves=20,
+              spawn_copies=2, spawn_moves=10, strict_support=False, boost_workers=0, boost_seconds=0.0,
+              cp_det=None, boost_det=0.0, wall_cap=600.0, **kw):
+        if cp_det is not None and boost_workers and boost_workers > 1:
+            raise ValueError("cp_det (fixed-work budgets) needs single-worker CP-SAT; drop boost_workers")
         kw.setdefault("n_particles", 16)
         super().__init__(dictionary, known_cipher, **kw)
+        self.cp_det = cp_det
+        self.boost_det = boost_det
+        self.wall_cap = wall_cap
         self.strict_support = strict_support
         self.boost_workers = boost_workers
         self.boost_seconds = boost_seconds
@@ -289,29 +335,42 @@ class ExactSolver(ParticleSolver):
 
         solves, self.complete = 0, False
         model = None
+        wall_capped = False
         if s.K > 0:
             model = GameModel(s, obs["history"])
             if len(ok):
                 for p in range(len(s.D)):
                     model.cut(p)
-            deadline = t0 + self.cp_seconds
+            det_mode = self.cp_det is not None
+            deadline = t0 + (self.wall_cap if det_mode else self.cp_seconds)
+            det_budget = self.cp_det if det_mode else None
             boosted = False
             while len(s.D) < self.max_particles or not s.consistent().any():
                 left = deadline - time.time()
                 if left <= 0:
+                    if det_mode:
+                        wall_capped = True
                     break
                 workers = None
-                if not s.consistent().any() and (self.boost_workers or self.boost_seconds):
+                if not s.consistent().any() and (self.boost_workers or self.boost_seconds or self.boost_det):
                     # No decoder fits yet: probes chosen now would rest on broken
                     # particles, so spend extra effort on this one search.
-                    workers = self.boost_workers or None
+                    workers = None if det_mode else (self.boost_workers or None)
                     if not boosted:
-                        deadline += self.boost_seconds
-                        left += self.boost_seconds
+                        if det_mode:
+                            det_budget += self.boost_det
+                        else:
+                            deadline += self.boost_seconds
+                            left += self.boost_seconds
                         boosted = True
+                det_left = None
+                if det_mode:
+                    det_left = det_budget - model.det_used
+                    if det_left <= 1e-3:
+                        break
                 h = int(self.rng.integers(len(s.D)))
                 model.hint(s.D[h], s.T[h])
-                status, d, words = model.solve(left, int(self.rng.integers(2 ** 31)), workers)
+                status, d, words = model.solve(left, int(self.rng.integers(2 ** 31)), workers, det_left)
                 solves += 1
                 if status == "infeasible":
                     self.complete = True
@@ -332,8 +391,13 @@ class ExactSolver(ParticleSolver):
         s.logw = s.logpi.copy()  # weight = sum_i log nz_i for consistent particles
         turn = dict(K=s.K, particles=len(s.D), consistent=int(s.consistent().sum()),
                     solves=solves, complete=self.complete, seconds=round(time.time() - t0, 2))
-        if model is not None and model.errors:
-            turn["solver_errors"] = model.errors
+        if model is not None:
+            turn["cp_det"] = round(model.det_used, 3)    # CP-SAT deterministic time this turn
+            turn["cp_wall"] = round(model.wall_used, 3)  # CP-SAT wall-clock time this turn
+            if model.errors:
+                turn["solver_errors"] = model.errors
+        if wall_capped:
+            turn["wall_capped"] = True
         self.stats.append(turn)
 
     def _well_supported(self):
@@ -348,13 +412,14 @@ class ExactSolver(ParticleSolver):
         return super()._well_supported()
 
 
-def alternative_exists(table, obs, targets, seconds=60.0, seed=0):
+def alternative_exists(table, obs, targets, seconds=60.0, seed=0, det=None):
     """Identifiability check for a finished (or ongoing) game.
 
     Is there a word tuple other than the true one that is consistent with all
     feedback in `obs` under some cipher? Solved targets are fixed. Returns
     True (ambiguous), False (the feedback pins the targets down) or None (no
-    answer within `seconds`). This measures the information the guesses
+    answer within `seconds`, or within `det` units of CP-SAT deterministic time
+    if given; a deterministic limit makes the answer machine-independent). This measures the information the guesses
     gathered, independent of how well an agent used it.
     """
     from .search import CipherSearch
@@ -373,5 +438,5 @@ def alternative_exists(table, obs, targets, seconds=60.0, seed=0):
     if not lits:
         return False
     model.m.AddBoolOr(lits)
-    status, _, _ = model.solve(seconds, seed)
+    status, _, _ = model.solve(seconds, seed, det=det)
     return {"found": True, "infeasible": False, "timeout": None, "error": None}[status]
