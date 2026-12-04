@@ -194,6 +194,10 @@ def test_strict_support_needs_min_support_particles(tiny_dict):
 
 
 def test_boost_gives_cp_sat_more_time_and_workers(tiny_dict, monkeypatch):
+    """On a turn that starts with no consistent particle, CP-SAT gets boost_seconds
+    extra and boost_workers workers. The situation is created directly (scrambled
+    particles, no repair) rather than waited for, so the test does not depend on
+    how much CP-SAT finishes within its time limit."""
     seen = []
     real = GameModel._run
 
@@ -203,14 +207,28 @@ def test_boost_gives_cp_sat_more_time_and_workers(tiny_dict, monkeypatch):
 
     monkeypatch.setattr(GameModel, "_run", spy)
     env = WordleEnv(tiny_dict)
-    # No repair: new feedback breaks every particle, so some turn starts with none consistent.
     agent = ExactSolver(tiny_dict, cp_seconds=1, boost_seconds=2, boost_workers=2, repair_moves=0)
-    for seed in range(4):
-        run(agent, env, seed, 4)
-        if any(w == 2 for _, w in seen):
-            break
-    boosted = [s for s, w in seen if w == 2]
-    assert boosted and max(boosted) > 1.5  # extra time beyond cp_seconds on a boosted solve
+    obs, _ = env.reset(0, n=4)
+    agent.reset(obs, 0)
+    for _ in range(4):
+        obs, _, done, *_ = env.step(agent.act(obs))
+        assert not done
+    s = agent.search
+    rng = np.random.default_rng(0)
+    # Scramble every particle: decoder and working words (the repair step refits a
+    # decoder to its working words, so scrambling only the decoder gets undone).
+    s.D = np.stack([rng.permutation(26) for _ in range(len(s.D))]).astype(np.int64)
+    s.T = np.stack([[rng.integers(lo, hi) for lo, hi in zip(s.lo, s.hi)] for _ in range(len(s.D))]).astype(np.int64)
+    s._refresh_all()
+    assert not s.consistent().any()  # scrambled decoders do not fit 4 guesses of feedback
+    # Switch off local repair for this update (with 6 words per length it can often
+    # refit even random words), so the turn reliably reaches CP-SAT with no
+    # consistent particle.
+    monkeypatch.setattr(type(s), "move", lambda self, *a, **k: None)
+    seen.clear()
+    agent._update(obs)
+    boosted = [sec for sec, w in seen if w == 2]
+    assert boosted and boosted[0] > 1.5  # first solve of the turn: cp_seconds + boost_seconds, 2 workers
 
 
 def test_presets_and_overrides(tiny_dict):

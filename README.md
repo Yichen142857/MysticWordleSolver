@@ -152,6 +152,7 @@ scripts/
   evaluate.py             paired evaluation of the baselines (section 8 metrics)
   identifiability.py      post-hoc identifiability checks on saved results, at any guess count (--workers, --det-time)
   calibrate_cpsat.py      measures CP-SAT work per second and prints fixed-work budgets matching v7's 25 s / 60 s
+  run_hard_track.sh       calibration + v7 at both tracks + identifiability, half the machine, resumable
   run_budget.sh           budget run on half the machine (resumable), e.g. `scripts/run_budget.sh 16 50 exact`
   train_bc.py             trains the plain behavioral clone on exact-solver demos
   train_rerank.py         trains the candidate reranker on exact-solver demos (recorded with full_candidates)
@@ -451,12 +452,21 @@ A wall-clock safety cap (`wall_cap`, 600 s per turn) remains. If it is ever hit,
 - `identifiability.py --workers N --det-time X`.
 - `ExactSolver(preset="v7")`.
 - Every turn records `cp_det` and `cp_wall`.
+- Boost fix: with timed budgets, the boost is now applied before the out-of-time check. Previously, a repair step that used up the base budget ended the turn before the boosted search started. That was rare at 25 s; with fixed-work budgets repair time does not count. The flaky boost test now creates the no-consistent-particle situation directly.
 
-**Runs to do (on the cloud machine, val pool):**
-1. Calibrate: `python scripts/calibrate_cpsat.py --n 4 6 8 --games 2 --turns 12 --workers 6`.
-2. v7 with fixed-work budgets, standard track: it should land near the timed v7's 97%, which confirms the calibration kept its strength.
-3. The same at the hard track (N + 12): the direct confirmation of the 69% estimate.
-4. Identifiability after 8, 10 and 12 guesses on the hard-track games: the share whose targets are pinned down by guess 12 bounds what any agent can be sure to win at N + 12.
+**Runs to do (val pool):** `scripts/run_hard_track.sh` runs all of them on half the machine (half the cores, low priority, resumable):
+1. Calibrate: once, saved to `results/hard-track/calibration.json` and reused on restart, so the budgets never change mid-study.
+2. v7 with fixed-work budgets on the hard track (N + 12): the direct confirmation of the 69% estimate.
+3. The same on the standard track (N + 16): it should land near the timed v7's 97%, which confirms the budgets kept its strength.
+4. Identifiability after 8, 10 and 12 guesses on the hard-track games: the share pinned down by guess 12 bounds what any agent can be sure to win at N + 12.
+5. Summaries in `results/hard-track/summary.txt`.
+
+```
+mkdir -p logs
+nohup caffeinate -i scripts/run_hard_track.sh 20 10 > logs/hard-track.log 2>&1 &   # games per N: hard, standard
+```
+
+The arguments are games per N (N = 4–8), defaulting to 20 hard and 10 standard (about 8–10 h on 4 cores of an M-series Mac). Re-running with larger numbers, e.g. `50 50` on a big machine, plays only the missing games. `SMOKE=1` runs a 4-minute pipeline test. One v7 process peaks at about 0.45 GB of RAM.
 
 ### Next steps
 

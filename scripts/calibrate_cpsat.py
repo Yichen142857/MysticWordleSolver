@@ -58,6 +58,7 @@ def main():
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--agent-kwargs", default="{}", help="extra ExactSolver settings (JSON), e.g. smaller n_probes")
     ap.add_argument("--out", type=Path, help="also save per-turn records here (JSON lines)")
+    ap.add_argument("--json", type=Path, help="write {rate, cp_det, boost_det, ...} here for scripts")
     args = ap.parse_args()
 
     extra = json.loads(args.agent_kwargs)
@@ -86,6 +87,10 @@ def main():
           f"(per-turn quartiles {', '.join(f'{x:.3f}' for x in q)})")
     print(f"matching budgets: {v7['cp_seconds']:.0f} s -> cp_det {cp_det}, "
           f"+{v7['boost_seconds']:.0f} s boost -> boost_det {boost_det}")
+    if args.json:
+        args.json.write_text(json.dumps({"rate": round(rate, 4), "cp_det": cp_det, "boost_det": boost_det,
+                                         "turns": len(timed), "games": len(jobs), "workers": args.workers,
+                                         "date": time.strftime("%Y-%m-%d %H:%M")}, indent=2) + "\n")
     print("use:")
     print(f"""  --agent-kwargs '{{"exact": {{"preset": "v7", "cp_det": {cp_det}, "boost_det": {boost_det}}}}}'""")
 

@@ -346,23 +346,24 @@ class ExactSolver(ParticleSolver):
             det_budget = self.cp_det if det_mode else None
             boosted = False
             while len(s.D) < self.max_particles or not s.consistent().any():
-                left = deadline - time.time()
-                if left <= 0:
-                    if det_mode:
-                        wall_capped = True
-                    break
                 workers = None
                 if not s.consistent().any() and (self.boost_workers or self.boost_seconds or self.boost_det):
                     # No decoder fits yet: probes chosen now would rest on broken
-                    # particles, so spend extra effort on this one search.
+                    # particles, so spend extra effort on this one search. The boost
+                    # is applied before the time check, so a slow repair step cannot
+                    # use up the turn before the boosted search starts.
                     workers = None if det_mode else (self.boost_workers or None)
                     if not boosted:
                         if det_mode:
                             det_budget += self.boost_det
                         else:
                             deadline += self.boost_seconds
-                            left += self.boost_seconds
                         boosted = True
+                left = deadline - time.time()
+                if left <= 0:
+                    if det_mode:
+                        wall_capped = True
+                    break
                 det_left = None
                 if det_mode:
                     det_left = det_budget - model.det_used
