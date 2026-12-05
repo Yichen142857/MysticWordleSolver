@@ -154,6 +154,7 @@ class ParticleSolver(_SearchAgent):
         move_params=None,
         full_candidates=False,
         top_k=32,
+        calibrator=None,
     ):
         super().__init__(dictionary, known_cipher)
         self.guess_table = WordTable(sorted(dictionary.guesses, key=lambda w: (len(w), w)))
@@ -175,6 +176,17 @@ class ParticleSolver(_SearchAgent):
         # demonstrations for the reranker (mystic_wordle/rerank.py).
         self.full_candidates = full_candidates
         self.top_k = top_k
+        # calibrator: a path to a model from scripts/train_calibration.py (or a
+        # Calibrator). When set, P(solve) for every word is the calibrated
+        # probability instead of the raw hypothesis share, for the commit rule,
+        # the forced choice and the probe bonus, and the particle-support rule
+        # is dropped (the calibration already accounts for support).
+        self.calibrator_path = None
+        if isinstance(calibrator, (str, bytes)) or hasattr(calibrator, "__fspath__"):
+            from ..calibration import Calibrator
+            self.calibrator_path = str(calibrator)
+            calibrator = Calibrator.load(calibrator)
+        self.calibrator = calibrator
 
     def reset(self, obs, seed):
         self._start(obs, seed, self.n_particles, self.beta)
@@ -250,14 +262,18 @@ class ParticleSolver(_SearchAgent):
         for g in s.guessed:
             p_solve.pop(g, None)
 
-        best_word, best_p = max(p_solve.items(), key=lambda kv: kv[1], default=(None, 0.0))
-        well = self._well_supported()
-        confident = best_p >= self.commit and well
         decision = {
             "support": int(len(s.D) if s.known else s.consistent().sum()),
             "complete": bool(getattr(self, "complete", False)),
             "marginals": self._marginals(words, h_w, unsolved),
         }
+        well = self._well_supported()
+        if self.calibrator is not None:
+            p_solve = self._calibrated(p_solve, decision, obs, len(unsolved))
+            decision["calibrated"] = True
+            well = True
+        best_word, best_p = max(p_solve.items(), key=lambda kv: kv[1], default=(None, 0.0))
+        confident = best_p >= self.commit and well
         go_solve = best_word is not None and (confident or obs["budget_left"] <= len(unsolved))
         if go_solve and not self.full_candidates:
             decision.update(mode="commit" if confident else "forced", guess=best_word, p_solve=round(best_p, 4),
@@ -322,6 +338,25 @@ class ParticleSolver(_SearchAgent):
     def _select(self, expert, cands, ctx):
         """Hook for learned agents: pick a guess from the candidate set. Default: the expert's rule."""
         return expert
+
+    def _calibrated(self, p_solve, decision, obs, n_unsolved):
+        """Calibrated P(solve) per word, from the same top-5-per-target lists that
+        --record-decisions stores (so training and play see identical features).
+        A word in several targets' lists gets 1 - prod(1 - q). Words outside every
+        top-5 list get 0: on held-out games, raw shares below 0.1 were right about 0.1% of the time."""
+        from ..calibration import TOP_K, features
+        rows, keys = [], []
+        for top in decision["marginals"].values():
+            top = [(w, float(p)) for w, p in top][:TOP_K]
+            for r, (w, _) in enumerate(top):
+                rows.append(features(top, r, decision["support"], decision["complete"], len(obs["history"]),
+                                     obs["budget_left"], n_unsolved, obs["n"], len(w)))
+                keys.append(w)
+        miss: dict[str, float] = {}
+        if rows:
+            for w, q in zip(keys, self.calibrator.predict(rows)):
+                miss[w] = miss.get(w, 1.0) * (1.0 - float(q))
+        return {w: (1.0 - miss[w]) if w in miss else 0.0 for w in p_solve}
 
     def _marginals(self, words, h_w, unsolved, k=5):
         """Top-k posterior words per unsolved target (target index -> [[word, prob], ...])."""
