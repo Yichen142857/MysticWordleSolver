@@ -10,6 +10,11 @@ Examples:
 Writes one JSON line per game to --out (default results/<timestamp>.jsonl) and
 prints a summary table. `summarize` can be re-run on saved files:
   python scripts/evaluate.py --summarize results/a.jsonl results/b.jsonl
+
+Replay chosen games of an earlier run (same seeds, so still paired), e.g. its
+lost games plus 25 of its won games:
+  python scripts/evaluate.py --agents planner ... --games-from results/x.jsonl --games-filter lost
+  python scripts/evaluate.py --agents planner ... --games-from results/x.jsonl --games-filter won --games-limit 25
 """
 
 from __future__ import annotations
@@ -17,11 +22,19 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from collections import defaultdict
 from multiprocessing import Pool
 from pathlib import Path
+
+# One math-library thread per process, set before numpy loads: multithreaded BLAS can sum
+# in a different order run to run, which flips near-ties and breaks exact reproducibility
+# of v7-det games (seen as guess-list mismatches in paired runs). --workers sets CPU use.
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+             "NUMBA_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -29,10 +42,12 @@ sys.path.insert(0, str(ROOT))
 from mystic_wordle import BUDGET_TRACKS, Cipher, CipherSampler, Dictionary, TargetSampler, WordleEnv  # noqa: E402
 from mystic_wordle.baselines import ConsistentGuesser, ParticleSolver, RandomGuesser  # noqa: E402
 from mystic_wordle.baselines.exact import ExactSolver, alternative_exists  # noqa: E402
+from mystic_wordle.baselines.planner import PlannerSolver  # noqa: E402
+from mystic_wordle.baselines.guided import GuidedSolver  # noqa: E402
 from mystic_wordle.baselines.search import WordTable  # noqa: E402
 
 AGENTS = {"random": RandomGuesser, "consistent": ConsistentGuesser, "particle": ParticleSolver,
-          "exact": ExactSolver, "bc": None, "rerank": None}  # bc, rerank: learned agents, imported on use (need torch)
+          "exact": ExactSolver, "planner": PlannerSolver, "guided": GuidedSolver, "bc": None, "rerank": None}  # bc, rerank: learned agents, imported on use (need torch)
 SEED_STRIDE = 1_000_003  # seed = seed_base + n * SEED_STRIDE + game index
 
 
@@ -260,6 +275,18 @@ def summarize(rows) -> str:
 
 # -- main ---------------------------------------------------------------------
 
+def select_games(path: Path, which: str = "all", limit: int | None = None) -> set[tuple[int, int]]:
+    """(n, game) pairs of a results file, optionally only lost or won games, thinned evenly to `limit`."""
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    rows = [r for r in rows if "error" not in r]
+    if which != "all":
+        rows = [r for r in rows if r["won"] == (which == "won")]
+    keys = sorted({(r["n"], r["game"]) for r in rows})
+    if limit is not None and len(keys) > limit:
+        keys = [keys[int(i * len(keys) / limit)] for i in range(limit)]
+    return set(keys)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--agents", nargs="+", choices=list(AGENTS), default=list(AGENTS))
@@ -288,6 +315,12 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="append to --out, skipping games already in it (crashed games are retried)")
     ap.add_argument("--summarize", nargs="+", type=Path, help="only summarize these result files")
+    ap.add_argument("--games-from", type=Path,
+                    help="play only the (n, game) pairs found in this results file (and in --n / --games)")
+    ap.add_argument("--games-filter", choices=["all", "lost", "won"], default="all",
+                    help="with --games-from: which of its games to play")
+    ap.add_argument("--games-limit", type=int, default=None,
+                    help="with --games-from: at most this many games, spread evenly over the file's (n, game) order")
     args = ap.parse_args()
 
     if args.summarize:
@@ -306,6 +339,10 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     # Interleave agents so partial runs stay paired.
     jobs = [(a, n, g) for n in args.n for g in range(args.games) for a in args.agents]
+    if args.games_from:
+        keep = select_games(args.games_from, args.games_filter, args.games_limit)
+        jobs = [j for j in jobs if (j[1], j[2]) in keep]
+        print(f"--games-from: {len(keep)} games selected", flush=True)
     rows = []
     mode = "w"
     if args.resume and out.exists():

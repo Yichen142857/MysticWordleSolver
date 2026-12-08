@@ -142,6 +142,13 @@ class GameModel:
         else:
             m.AddBoolOr(lits)
 
+    def hint_decoder(self, d):
+        """Hint only the cipher letters, from a decoder (typed -> plaintext); no word hints."""
+        self.m.ClearHints()
+        dinv = np.argsort(d)
+        for x in range(26):
+            self.m.AddHint(self.c[x], int(dinv[x]))
+
     def hint(self, d, t):
         self.m.ClearHints()
         dinv = np.argsort(d)
@@ -151,6 +158,28 @@ class GameModel:
             local = np.flatnonzero(self.words[i] == t[i])
             if local.size:
                 self.m.AddHint(self.w[i], int(local[0]))
+
+    def solve_partial(self, d_partial, seconds, seed, det=None):
+        """Solve with a partial decoder held fixed (CP-SAT assumptions): typed letter y with
+        d_partial[y] = x >= 0 forces plaintext x to encrypt to y. Same return as solve();
+        "infeasible" here only means this partial decoder cannot be completed. The fixing
+        literals are cached on the model and the assumptions are cleared afterwards."""
+        if not hasattr(self, "_fix"):
+            self._fix = {}
+        lits = []
+        for y in np.flatnonzero(np.asarray(d_partial) >= 0):
+            x = int(d_partial[y])
+            if (x, int(y)) not in self._fix:
+                b = self.m.NewBoolVar("")
+                self.m.Add(self.c[x] == int(y)).OnlyEnforceIf(b)
+                self._fix[x, int(y)] = b
+            lits.append(self._fix[x, int(y)])
+        self.m.ClearAssumptions()
+        self.m.AddAssumptions(lits)
+        try:
+            return self.solve(seconds, seed, det=det)
+        finally:
+            self.m.ClearAssumptions()
 
     def solve(self, seconds, seed, workers=None, det=None):
         """-> (status, decoder, words); status is "found", "infeasible", "timeout" or "error".
@@ -341,6 +370,7 @@ class ExactSolver(ParticleSolver):
             if len(ok):
                 for p in range(len(s.D)):
                     model.cut(p)
+            self._before_search(model, obs)  # hook (no-op here; GuidedSolver seeds decoders)
             det_mode = self.cp_det is not None
             deadline = t0 + (self.wall_cap if det_mode else self.cp_seconds)
             det_budget = self.cp_det if det_mode else None
@@ -370,7 +400,7 @@ class ExactSolver(ParticleSolver):
                     if det_left <= 1e-3:
                         break
                 h = int(self.rng.integers(len(s.D)))
-                model.hint(s.D[h], s.T[h])
+                self._hint(model, h)
                 status, d, words = model.solve(left, int(self.rng.integers(2 ** 31)), workers, det_left)
                 solves += 1
                 if status == "infeasible":
@@ -399,7 +429,19 @@ class ExactSolver(ParticleSolver):
                 turn["solver_errors"] = model.errors
         if wall_capped:
             turn["wall_capped"] = True
+        if getattr(self, "_guide_info", None) is not None:
+            turn["guide"] = self._guide_info
+            self._guide_info = None
         self.stats.append(turn)
+
+    # Hooks for subclasses (baselines/guided.py). v7 behavior is unchanged: the random
+    # stream is drawn exactly as before.
+    def _before_search(self, model, obs):
+        pass
+
+    def _hint(self, model, h):
+        s = self.search
+        model.hint(s.D[h], s.T[h])
 
     def _well_supported(self):
         # With complete coverage the posterior support is known, so trust it.
