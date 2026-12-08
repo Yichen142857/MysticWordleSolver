@@ -9,7 +9,9 @@ Equivalent view: since a bijection preserves matches, `score(g, c(t)) = score(c�
 ## 2. Rules
 
 - **Targets:** N distinct words from the target list (section 5), N uniform over {4..8}.
-- **Budget:** B(N) = N + 16, set by the budget study (section 10). The exact-constraint solver wins about 84% of games at this budget, about the same for every N.
+- **Budget:** two tracks, `BUDGET_TRACKS` in `mystic_wordle/game.py`:
+  - **Standard, B(N) = N + 16**, set by the budget study (section 10). The exact solver wins 84% at 10 s of CP-SAT per turn, and v7 about 97%.
+  - **Hard, B(N) = N + 12**, chosen on 2026-12-03 on the val pool from v7 alone, before any model was trained or tuned against it. v7 wins 69% (estimated) and 70% (measured, 100 val games), leaving room for a better policy. Use `evaluate.py --track hard`.
 - **Cipher:** uniform permutation of a–z, one per game, shared by all targets. Applied to **targets only**. Applying it to guesses too would cancel its effect on feedback.
 - **Valid guess:** word in the guess dictionary, length 5–10, lowercase a–z. Test-pool words are allowed.
 - **Invalid guess:** rejected. No feedback, no budget cost, not in history. Logged.
@@ -128,13 +130,14 @@ The core difficulty is cipher inference. Track it separately from target identif
 - N uniform over {4..8}, one cipher per game.
 - R_max = 20.
 - Budget B(N) = N + 16: the exact solver wins 84% of games (50 games per N, test pool, 10 s of CP-SAT per turn), with room for a learned agent above and learning signal below. With 25 s per turn, the setting of every learned-model comparison, it wins 90% (224/250 on both val and test). The stronger v7 solver (2026-12-03, see "Stronger exact solver" in section 10) wins about 97% at the same budget: 96.8% on val and 97.0% on test, pooled over two runs of the same games.
+- Hard track B(N) = N + 12: chosen on val from v7 alone before any model work. v7 with fixed-work budgets (v7-det) wins 70% (section 10, "Hard-track results").
 - Data: Zipf ≥ 3.0 targets, 80/10/10 pools per length (seed 0, frozen), equal length weights (section 5).
 
-**Open:** none blocking. The learned model (plan step 6) is done. Remaining: the ablations in the table above (identity cipher is done for the exact solver and the reranker) and the write-up.
+**Open:** a model that beats v7-det on the hard track (plan at the end of section 10). The learned models built so far (plain clone, reranker, RL) do not beat the exact solver. Also remaining: the ablations in the table above (identity cipher is done for the exact solver and the reranker) and the write-up.
 
 ## 10. Code
 
-Status: plan steps 1–6 are done: spec, data (final and frozen), environment, solvability and budget study, algorithmic baselines, and the learned model. The game's budget is B = N + 16. The tests pass (93). On 2026-12-03 the exact solver got three opt-in fixes (v7) and now wins about 97% on val and test (two runs pooled), up from 90%. Next are the ablations and the write-up (steps 7–8). Results and next steps are below.
+Status: plan steps 1–6 are done: spec, data (final and frozen), environment, solvability and budget study, algorithmic baselines, and the learned model. The game's budget is B = N + 16 (standard track), plus a hard track at N + 12 where v7-det wins 74.8% (250 val games). The tests pass (112). The next step is a model that beats v7 on the hard track (plan at the end of this section). On 2026-12-03 the exact solver got three opt-in fixes (v7) and now wins about 97% on val and test (two runs pooled), up from 90%. Results and next steps are below.
 
 ```
 data/
@@ -148,7 +151,12 @@ scripts/
   build_dictionary.py     rebuilds words.tsv and by_length/ (needs `wordfreq`)
   freeze_data.py          writes/verifies data/splits and manifest.json (--check)
   evaluate.py             paired evaluation of the baselines (section 8 metrics)
-  identifiability.py      post-hoc identifiability checks on saved results, at any guess count
+  identifiability.py      post-hoc identifiability checks on saved results, at any guess count (--workers, --det-time)
+  calibrate_cpsat.py      measures CP-SAT work per second and prints fixed-work budgets matching v7's 25 s / 60 s
+  run_hard_track.sh       calibration + v7 at both tracks + identifiability, half the machine, resumable
+  train_calibration.py    fits the solve-probability calibrator from decision records (models/calibration-v1.json)
+  compare_runs.py         paired comparison of two runs on the same games (sign test, identical-game check)
+  analyze_losses.py       loss analysis of a run recorded with --record-decisions
   run_budget.sh           budget run on half the machine (resumable), e.g. `scripts/run_budget.sh 16 50 exact`
   train_bc.py             trains the plain behavioral clone on exact-solver demos
   train_rerank.py         trains the candidate reranker on exact-solver demos (recorded with full_candidates)
@@ -423,16 +431,246 @@ Neither gap to v7 is significant (sign test p = 1.00 and 0.23). The checkpoint i
 
 No run-to-run difference is significant. Over all 1,000 games each, v7 wins 96.9% (95.6–97.8) and the reranker 96.5% (95.2–97.5). Every run stays between 95.6% and 98.0%, and the first run's 98% was the high end. Most losses do not repeat: exact v7 lost 26 different games across the two runs (val and test), and only 5 of them in both runs. CP-SAT's wall-clock limit makes the rest depend on timing. Raw rows: `results/*-v7-r2.jsonl`.
 
+### Hard track (B = N + 12) and fixed-work CP-SAT budgets (2026-12-03)
+
+**Why a hard track.** At N + 16 v7 wins about 97%, and run-to-run noise is ±1–2 points, so a better model could not show a measurable gain. v7 also ignores the budget, apart from forcing solves at the very end. When guesses are scarce, budget-aware probe choice and commit timing are what a learned policy could improve. N + 16 stays the standard track. Both tracks and the full win-rate-by-budget curve are reported for every method.
+
+**How N + 12 was chosen.** On the val pool, from v7 alone, before any model was trained against it. The figures are the share of v7's games won within N + e guesses (both runs, 500 games per pool):
+
+| Budget | N+10 | N+11 | N+12 | N+13 | N+14 | N+16 |
+|---|---|---|---|---|---|---|
+| v7, val | 32% | 52% | 69% | 79% | 86% | 97% |
+| v7, test | 31% | 51% | 68% | 80% | 88% | 97% |
+
+At N + 12 the per-N range is 51–80%, with small N hardest. A direct v7 run at N + 12 confirms the estimate (commands below).
+
+**Fixed-work budgets.** v7's CP-SAT limits are wall-clock seconds, so the same games give 95.6–98.0% from run to run, and results shift between machines. With `cp_det` set, each turn's CP-SAT budget is counted in CP-SAT deterministic time, a machine-independent work count, instead (`boost_det` adds the boost). With one worker and fixed seeds, a game is then played identically on any machine; `tests/test_exact.py` checks this. `scripts/calibrate_cpsat.py` converts v7's 25 s / 60 s into work units on the calibration machine, measured with as many parallel games as the real runs use:
+- MacBook (M-series, 8 cores, 4 workers): 2.21 units per second, so 25 s → 55.3 units and the 35 s boost → 77.4 units;
+- this repo's CI sandbox: about 1.3 units per second.
+
+**Reference setting from now on: `v7-det` = `{"preset": "v7", "cp_det": 55.3, "boost_det": 77.4}`** (the MacBook calibration). It is as strong as the timed v7 (98% at N + 16, below), it is reproducible on any machine, and every new method is compared against it. A wall-clock safety cap (`wall_cap`, 600 s per turn) remains; a turn that hits it records `wall_capped`.
+
+**Other changes:**
+- `--track standard|hard`, a `--label` per configuration, and the solver settings stored in every row (`agent_kwargs`), so different settings are never pooled.
+- The summary groups by budget and prints the win-rate-by-budget curve (N+8 … the run's budget, per N plus pooled).
+- `identifiability.py --workers N --det-time X`.
+- `ExactSolver(preset="v7")`.
+- Every turn records `cp_det` and `cp_wall`.
+- Boost fix: with timed budgets, the boost is now applied before the out-of-time check. Previously, a repair step that used up the base budget ended the turn before the boosted search started. That was rare at 25 s; with fixed-work budgets repair time does not count. The flaky boost test now creates the no-consistent-particle situation directly.
+
+### Hard-track results (2026-12-04, val pool, v7-det, MacBook, 4 workers)
+
+Run with `scripts/run_hard_track.sh 20 10` (12 h in total). Raw files and the summary are in `results/hard-track/`.
+
+| Track | Games | Won (95% CI) | N=4 | N=5 | N=6 | N=7 | N=8 | Guesses used | s/game |
+|---|---|---|---|---|---|---|---|---|---|
+| Hard, N + 12 | 100 | **70% (60–78%)** | 55% | 80% | 85% | 55% | 75% | 15.7–18.6 | 400–600 |
+| Standard, N + 16 | 50 | **98% (89–100%)** | 100% | 100% | 100% | 100% | 90% | 16.1–19.3 | 400–600 |
+
+- **The fixed-work budgets kept v7's strength:** 98% at N + 16, against about 97% for the timed v7.
+- **The hard track lands on its estimate:** 70% measured against 69% estimated. Reading the standard-track games at N + 12 gives 66%, so the shortcut agrees with a direct run again.
+- **N = 4 is the hardest at a tight budget,** as predicted. It solves only 72% of its targets and often loses several in one game; other N solve 91–97%. Per-N intervals are about ±20 points with 20 games, so N = 7's 55% is probably noise.
+- **Short targets are hardest:** 80% of 5-letter targets solved, against 90–97% for longer ones.
+- **Reproducibility:** no turn hit the wall-clock cap. Two hard-track games caught a CP-SAT crash and recovered through the fallback.
+
+**Identifiability after 8 / 10 / 12 guesses (hard-track games).** The checks use a fixed-work limit of 265 units, about 120 s on the MacBook. Counts are unique / decided, with timeouts in brackets:
+
+| Guesses | N=4 | N=5 | N=6 | N=7 | N=8 | all |
+|---|---|---|---|---|---|---|
+| 8 | 0/20 | 0/19 (1) | 0/13 (7) | 0/8 (12) | 0/3 (17) | 0/63 (37) |
+| 10 | 0/20 | 2/19 (1) | 4/15 (5) | 6/10 (10) | 0/3 (17) | 12/67 (33) |
+| 12 | 6/20 | 7/19 (1) | 8/19 (1) | 11/18 (2) | 5/13 (7) | 37/89 (11) |
+
+Being unique after B − N guesses is a *sufficient* condition for a guaranteed win with perfect inference, not a necessary one. v7 wins 70% of games while only 42% are unique at guess 12: it solves targets along the way, and each solve shrinks the remaining ambiguity. So these numbers are a lower bound on what perfect inference could guarantee, **not a ceiling** on the win rate. (An earlier version of this README said the opposite.) Timeouts at 8–10 guesses, mostly at N = 7–8, mean CP-SAT could not even find a second consistent answer within the limit. Every early check that did finish came back ambiguous, so those games are almost certainly ambiguous too. A real estimate of the room above v7 needs the *number* of consistent answers remaining, not only whether there is more than one.
+
+**How to run it again:** `scripts/run_hard_track.sh` does all the steps on half the machine (half the cores, low priority, resumable). It calibrates once, saving to `results/hard-track/calibration.json` and reusing it on restart, then runs v7 on the hard track, the standard-track check and the identifiability checks, and writes `results/hard-track/summary.txt`.
+
+```
+mkdir -p logs
+nohup caffeinate -i scripts/run_hard_track.sh 20 10 > logs/hard-track.log 2>&1 &   # games per N: hard, standard
+```
+
+Re-running with larger numbers, e.g. `50 50`, plays only the missing games. `SMOKE=1` runs a 4-minute pipeline test. One v7 process peaks at about 0.45 GB of RAM.
+
+### Loss analysis and calibrated v7 (2026-12-05)
+
+**Loss analysis (Phase 0).** The 100 hard-track val games were replayed with `--record-decisions`. Wins, mean guesses per N and caught CP-SAT errors all match the original run exactly. `scripts/analyze_losses.py` reproduces everything below.
+
+How often v7's "≥ 95% sure" word is the true target, by how many consistent particles back it:
+
+| Consistent particles | 0 | 1 | 2–3 | 4–15 | 16+ |
+|---|---|---|---|---|---|
+| Right | 0/992 = **0%** | 949/1406 = 67% | 400/502 = 80% | 168/174 = 97% | 86/86 = 100% |
+
+With no consistent particle, v7 falls back to the least-inconsistent one, and its "certain" words are then always wrong. v7's 4-particle rule stops it from committing on those, but the probe choice still gives them full solve credit. Solve attempts (P(solve) ≥ 0.25) before the forced phase are right 44% of the time: about 5 wrong attempts per won game and 7 per lost game. The 30 losses, by v7's belief at its last guess:
+- 10 still ambiguous (the true word in its top 5, at low probability);
+- 9 near coin-flips (rank 1–2 at p ≥ 0.3);
+- 9 "knew the answer" but had run out of guesses after many wrong attempts;
+- 2 wrong posteriors (the true word not in its top 5).
+
+**Gate: passed.** Only 2 of 30 losses are pure inference failures. Most come from acting on beliefs that look certain but are not.
+
+**Calibration model (`mystic_wordle/calibration.py`).** Logistic regression for P(word is the target), with one example per (turn, unsolved target, word in that target's top-5 list). Features: the word's probability and rank, the top-1 probability and the gap to the second, the number of consistent particles (0 / 1 / 2–3 / 4+, plus interactions with the probability), complete coverage, turn, budget left, slack, N and word length. Labels are free, because the true targets are known in training games. Training and play compute features from the same recorded top-5 lists; a test checks they agree.
+
+Preview, fitted on 50 val games and scored on the other 50 (not the final model, which is trained on the train pool):
+
+| | log loss | Brier | words at ≥ 95%: right |
+|---|---|---|---|
+| raw v7 probability | 0.571 | 0.086 | 53% (1,384 words) |
+| calibrated | 0.081 | 0.024 | 100% (394 words) |
+
+**Calibrated v7.** `ExactSolver(..., calibrator="models/calibration-v1.json")` uses the calibrated probability wherever v7 used its raw solve probability: the commit rule (commit at ≥ 0.95; the 4-particle rule is dropped, since calibration accounts for support), the forced-phase choice and the probe bonus. Nothing else changes, so a paired comparison with v7-det isolates the calibration.
+
+**Runs (MacBook, half the machine):**
+```
+python scripts/train_calibration.py results/demos/train-hard-v7det.jsonl \
+    --eval results/hard-track/val-hard-exact-v7det-decisions.jsonl --out models/calibration-v1.json
+nohup caffeinate -i nice -n 15 python scripts/evaluate.py --agents exact --cipher random --split val \
+    --n 4 5 6 7 8 --games 20 --workers 4 --track hard --label exact-v7-det-cal --record-decisions \
+    --agent-kwargs '{"exact": {"preset": "v7", "cp_det": 55.3, "boost_det": 77.4, "calibrator": "models/calibration-v1.json"}}' \
+    --out results/hard-track/val-hard-exact-v7det-cal.jsonl > logs/cal.log 2>&1 &
+python scripts/compare_runs.py results/hard-track/val-hard-exact-v7det.jsonl results/hard-track/val-hard-exact-v7det-cal.jsonl
+python scripts/analyze_losses.py results/hard-track/val-hard-exact-v7det-cal.jsonl
+```
+`models/calibration-v1.json` is a few KB and is tracked in git.
+
+**Result (val hard track, 250 paired games, 2026-12-07).** The calibrator, trained on 200 train-pool games, holds up on val: log loss 0.66 → 0.075, and its high bins are right (0.98 predicted → 99.9% observed). It does not move the win rate significantly:
+
+| | wins | 95% CI | targets solved |
+|---|---|---|---|
+| v7-det | 187/250 = 74.8% | 69.1–79.8% | 1406/1500 |
+| v7-det + calibration | 195/250 = 78.0% | 72.5–82.7% | 1417/1500 |
+
+29 games were won only by v7-det and 37 only by the calibrated version: sign test p = 0.39. The first 100 games showed +6 points; the next 150 showed +2. Detecting a 3-point gain at this discordance rate would take about 2,000 games. **Decision: v7-det stays the baseline** (74.8% at N + 12 on val); calibration is an optional component. A post-hoc split (better at N = 6–8, worse at N = 4–5) is a hypothesis only. 51 of the 55 calibrated-v7 losses are decision problems (20 near coin-flips, 19 still ambiguous, 12 ran out of guesses knowing the answer), not wrong posteriors (4), which motivates the planner.
+
+### Planner (plan step 1, 2026-12-07)
+
+`mystic_wordle/baselines/planner.py`, agent `planner` in `evaluate.py`. `PlannerSolver` is v7 (same arguments, same preset) plus an endgame check on its guesses:
+
+- **When.** On turns where the slack (guesses left minus unsolved targets) is at most `plan_slack` (default 3), and at least one decoder is consistent.
+- **World.** v7's consistent decoders, each with the full consistent-word set of every unsolved target, minus words already guessed without solving. Under the solver's model every consistent (decoder, word tuple) pair is equally likely, so this is v7's exact posterior over its decoder pool, not a sample. A first version used v7's ~1,000 sampled tuples as the world. Inside so few tuples nearly every guess looked like a certain win (P(win) ≈ 1 with six targets unsolved), so it was replaced.
+- **Candidates.** v7's guess, the 3 most likely words of each unsolved target, and the 10 best probes by v7's own utility.
+- **Value.** P(solve every target within the guesses left) when the candidate is played first and a greedy policy (always guess the word most likely to solve some target, filtering the world by each unsolved target's feedback and by which target a guess solved) plays the rest. It is averaged over 256 truths drawn from the world, the same truths for every candidate. This is a one-step rollout (policy-improvement) algorithm.
+- **Override.** Only if the best value beats v7's guess by `plan_margin` (default 0.03).
+- **Pairing.** The planner draws from its own random stream, so a planner game is identical to the v7-det game with the same seed until its first override. `scripts/plan_report.py` uses this. Games without an override must match v7 guess for guess (a reproducibility check), and the planner's effect is read off the games where it overrode.
+
+Known limits. The world is only as complete as v7's decoder pool, which is capped at 64 decoders, so values are optimistic when the pool is incomplete (the calibration analysis measured how often). The greedy continuation never probes, so values are most trustworthy with little slack; `plan_slack` is the main setting to tune. Planning costs about 0.3–1 s per planned turn on the test dictionary, small next to v7's CP-SAT time.
+
+On v7's own hypothesis sample, the world also showed a small v7 bug. v7 keeps decoders whose only candidate for a target is a word already guessed without solving it, so it gives weight to impossible scenarios. The planner drops them; v7 is unchanged, to keep the baseline fixed.
+
+**Dev protocol (val, paired with `results/hard-track/val-hard-exact-v7det.jsonl`).** Replay v7-det's 63 lost games and 37 of its won games (to catch harm) with `--games-from`, for `plan_slack` 2 and 4, then compare:
+```
+nohup caffeinate -i nice -n 15 python scripts/evaluate.py --agents planner --cipher random --split val \
+    --n 4 5 6 7 8 --games 50 --workers 2 --track hard --label planner-s2 --record-decisions \
+    --agent-kwargs '{"planner": {"preset": "v7", "cp_det": 55.3, "boost_det": 77.4, "plan_slack": 2}}' \
+    --games-from results/hard-track/val-hard-exact-v7det.jsonl --games-filter lost \
+    --out results/planner/val-lost-s2.jsonl > logs/planner-lost-s2.log 2>&1 &
+python scripts/plan_report.py --baseline results/hard-track/val-hard-exact-v7det.jsonl \
+    results/planner/val-lost-s2.jsonl results/planner/val-won-s2.jsonl
+```
+Then the chosen setting runs on all 250 val games (paired, with `compare_runs.py`), and once on the test pool.
+
+**Result: no gain (val dev runs, 2026-12-07).** Replays of v7-det's 63 lost and 37 of its 187 won val games:
+
+| | slack 2 | slack 4 |
+|---|---|---|
+| overridden lost games won by the planner | 7 of 25 | 10 of 26 |
+| overridden won games lost by the planner | 5 of 12 | 4 of 13 |
+| sign test on overridden games | p = 0.77 | p = 0.18 |
+| rough net over all 250 games (rescues − 187 × harm rate) | ≈ −18 | ≈ −10 |
+
+Overrides flip outcomes in both directions at similar rates, which is what a different but not better policy looks like. The lost-heavy dev set made it look better than it is: any change to a game v7 lost by bad luck wins some back. A fair dev set samples wins in proportion. Gating on complete coverage does not help: at slack 4 all five harmful overrides had complete coverage, and two of them were rated P(win) = 1.0. Two design flaws explain the overconfidence:
+1. **Unseen letters treated as known.** A decoder pins down only letters that have appeared in guesses; its mapping of the others is an arbitrary filler. The planner's world takes those fillers as fact, and the simulated truth comes from the same world, so in the lookahead a guess with new letters reveals exactly what the world expects.
+2. **Wrong continuation.** The lookahead assumes greedy guessing after the planner's guess; in play, v7 continues and keeps probing.
+
+Fixing either properly needs v7's inference (CP-SAT over the new letters) inside the lookahead. Planner v1 is recorded as a negative result; its runs are in `results/planner/`.
+
+Side finding: about 4% of no-override planner games differed from v7-det without any error or wall cap, while v7-det rerun on its own reproduced 8 of 8 games exactly. The most likely cause is the math-library thread count: `run_hard_track.sh` sets one thread per process, and the later commands did not. `evaluate.py` now sets it itself before numpy loads.
+
+### Mapping model (2026-12-07, first result: weak signal)
+
+Idea: v7 has no consistent decoder on about 21% of endgame turns (planner runs, slack 4). A network that predicts the decoder (typed letter → plaintext letter) from the history could seed v7's search on those turns. Code: `mystic_wordle/mapping/` (`data.py`: features and game generator, numpy only; `model.py`: network, torch), `scripts/train_mapping.py`, `tests/test_mapping.py`.
+
+- **Data.** Generated games with known ciphers: targets from the train pool, a random cipher, probes from v7 guess lists of train-pool games (other files are refused) or from a synthetic v7-like probe policy, then commit attempts. `encode_obs` is the only feature code, shared by generated and replayed real games; a test checks that generated games match the environment exactly.
+- **Model.** Message passing between letter nodes, guess nodes and (guess, target) feedback edges, plus self-attention among active letters. Typed letters have no identity (the cipher is a uniform permutation), so the network is equivariant over them (tested); plaintext letters have learned embeddings.
+- **Baseline.** Uniform: before any feedback every typed letter is equally likely to decode to any plaintext letter, so NLL log 26 = 3.258 and top-1 = 1/26 = 3.8%.
+
+| | NLL | top-1 | top-3 |
+|---|---|---|---|
+| uniform | 3.258 | 3.8% | 11.5% |
+| network (20,000 games, 3 epochs) | 3.139 | 6.6% | 18.2% |
+| naive Bayes (hand-built, no training) | 3.328 | 6.9% | 18.1% |
+
+Held-out generated games, active letters. The naive-Bayes estimate scores each "x decodes to y" by the Poisson likelihood of every observed green and total count, given the positional letter frequencies of the train words. Both reach about 7% top-1, and it barely rises late in the game (network: 5.5% in guesses 1–4, 7.1% in guesses 13+) or after targets are solved. Each count says little about any single letter. What pins the cipher down is the joint constraint that every target is a dictionary word, and so far only search (v7's CP-SAT) extracts it. At about 7% top-1 the predictions would be mostly wrong as hints for v7, so the v7 integration was not built. More data or a bigger network could still help, but closing the gap means learning to solve the constraint problem itself.
+
+**Dictionary-aware inference (untrained), and what it implies.** `mystic_wordle/mapping/meanfield.py` keeps a distribution over plaintext letters for each typed letter and a distribution over the dictionary words of each target. It alternates updates using a Gaussian approximation of each green and total count, with a soft one-to-one constraint (Sinkhorn). On generated games with no target solved and at least 8 guesses it reaches 10% top-1 and 23% top-3 (30 games), and 20 iterations do no better than 6. The true posterior is concentrated (v7's search usually leaves a handful of decoders), but averaging methods cannot find it among the many partial fits. When part of the true mapping is fixed, as a search would do, the rest becomes predictable:
+
+| letters already fixed | top-1 on the rest | top-3 on the rest |
+|---|---|---|
+| none | 10% | 23% |
+| 25% | 15% | 34% |
+| 50% | 35% | 58% |
+| 75% | 76% | 93% |
+
+(30 games each, active letters not fixed.) So the learned model should **guide a search** rather than predict the decoder in one pass: choose which letter to fix next and which plaintext letter to try first, with exact consistency checks doing the rest. Direction 1 as revised (2026-12-07):
+
+1. **Guidance gate, laptop.** Give v7's CP-SAT a decision strategy (variable and value order) from the conditional predictions (mean-field for now) on turns with no consistent decoder. Measure, on replayed val states at the same deterministic budget, how often it finds a consistent decoder, and the true one, compared with plain CP-SAT. Gate: a clear gain.
+2. **Learned conditional predictor, PACE.** Train a network to map (history, partial assignment) to the remaining letters, with free labels: generated games times random partial assignments, millions of samples on a GPU. It replaces mean-field as the guide if it is more accurate or faster.
+3. **Integration.** Paired val run of v7-det with learned guidance against v7-det at equal compute, then test.
+
+### Direction 1: learned search guidance (implemented 2026-12-08)
+
+Code: `mystic_wordle/guidance/` (`constraints.py` exact checks of partial decoders, `examples.py`, `lmf.py` the network, `predictors.py`, `search.py` beam search), `mystic_wordle/baselines/guided.py` (v7 + guidance), `scripts/train_guide.py`, `scripts/bench_guide.py`, `tests/test_guidance.py`, and three Slurm files in the project root (gitignored).
+
+- **Exact checks.** `Constraints` keeps, for each target, the dictionary words a partial decoder still allows: bounds on every green and total count from the fixed letters, exact once every active letter is fixed. A test checks the full-decoder case against brute-force scoring.
+- **Predictor.** `LearnedMeanField` unrolls the dictionary-aware mean-field: a word posterior per target over the full target dictionary, then closed-form evidence for each "typed x decodes to y", with learned scales, step sizes and a small per-entry correction (612 parameters). Untrained ("lmf0") it matches the earlier mean-field. It is trained on generated train-pool games with random correct partial decoders (30% with nothing fixed, the hint use).
+- **Guidance modes** (`GuidedSolver`, agent `guided` in `evaluate.py`), used only on turns that start with no consistent decoder:
+  - `hint`: CP-SAT's first search starts from the predictor's most likely decoder instead of a random inconsistent particle. The search stays complete.
+  - `partial`: a beam search fixes the predictor's most confident letters (half the active letters), then CP-SAT tries to complete each partial decoder within a quarter of the turn's budget.
+
+  ExactSolver got two no-op hooks for this. v7-det's play is unchanged (its reproducibility tests pass).
+
+**Laptop results with the untrained predictor (lmf0), generated hard states** (no target solved, 8+ guesses, CP-SAT budget 20 units each):
+
+| method | found a consistent decoder | mean CP-SAT work |
+|---|---|---|
+| plain CP-SAT (random hint) | 14/16 | 9.0 |
+| hint mode | 14/16 | 8.3 |
+| plain CP-SAT | 8/10 | |
+| partial mode (beam to 50%, then CP-SAT) | 0/10 | |
+
+Partial mode fails because the predictor's first letter choices are rarely right: every partial decoder handed to CP-SAT is a dead end. A pure beam search without CP-SAT dies after fixing 14–18 of 22–26 letters. Hint mode is a draw, at most a small saving of work. Training must make the early predictions much sharper for either mode to help. The PACE runs measure whether it does.
+
+**Plan and gates (PACE; Slurm files in the project root):**
+1. `sbatch train_guide.slurm`: 20,000 steps of batch 64 on one L40S, checkpointed and requeue-safe. Watch `logs/train_guide.jsonl`: held-out top-1 with 0% and 25% of letters fixed, against the untrained line at step 0 (about 20% and 27% on generated games). If those two numbers barely move, stop here.
+2. `sbatch bench_guide.slurm`: real val states where v7-det had no consistent decoder, at v7's budget (132.7 units). Plain vs untrained vs trained guide, both modes. Gate: the trained guide finds decoders in clearly more states than plain CP-SAT, paired on the same states.
+3. Only if the gate passes: `sbatch --export=ALL,AGENT=exact eval_guided.slurm` and `sbatch --export=ALL,AGENT=guided eval_guided.slurm` (250 val games each, same machine, so pairing is exact until the guide first acts), then `compare_runs.py`. Then test.
+
 ### Next steps
 
-1. **Ablations (section 9):** match-total-only feedback, a fixed cipher across games, per-position colors, varying N and budget. The identity cipher is done for the exact solver and the reranker.
-2. **Done: stronger reference solver (v7).** See above.
-   - The reranker has been retrained and evaluated on v7.
-   - The remaining losses suggest an endgame rule that starts committing earlier when the posterior is spread.
-3. **Optional: a working RL step.** It would need many more games, more rollouts per game (k = 8), and a reward closer to the decision (targets solved by the end, not the win bonus). That is days of 64-core compute.
-4. **Write-up (plan step 8).** Report wall-clock cost per game next to win rates.
+1. **A model that beats v7-det on the hard track** (plan below). This is the main open item. The calibrated v7 (not significant), the rollout planner (negative) and a first letter-mapping model (weak signal, about 7% top-1) are done. Direction 1 (learned search guidance) is implemented and awaits its PACE runs (section "Direction 1").
+2. **Ablations (section 9), on both tracks with v7-det:** match-total-only feedback, a fixed cipher across games, per-position colors, varying N and budget. The identity cipher is done for the exact solver and the reranker at N + 16.
+3. **Tighter hard-track numbers:** `scripts/run_hard_track.sh 50 50` (plays only the missing games), on a big machine.
+4. **Write-up (plan step 8).** Report compute per game (deterministic units or wall-clock seconds) next to win rates.
 5. **Store the checkpoints and demos** somewhere the group can reach. They are git-ignored, and `rerank.pt` is 86 KB.
 6. **CP-SAT crash (macOS / Python 3.14, ortools 9.15.6755):** `GameModel.solve` retries without hints and otherwise treats the turn as a timeout. Recurrences are logged in `turn_stats[*].solver_errors`.
+
+### Plan: a model that beats v7-det at N + 12
+
+What the earlier attempts showed:
+- The plain behaviour clone failed even without a cipher: it had to infer the posterior from raw history and pick one word out of 120k.
+- The reranker matched v7 but couldn't beat it: imitation only reaches the teacher.
+- RL found no gain at N + 16: there was almost no room, and the reward was noisy.
+
+So the plan keeps v7's exact posterior as the model's input, works on the hard track where there is room, and learns from **search**, which can exceed the teacher, rather than from imitation.
+
+0. **Loss analysis: done (2026-12-05), gate passed.** v7 acts on overconfident beliefs from small or inconsistent particle pools; only 2 of 30 losses are pure inference failures.
+0b. **Calibrated v7: done, not significant** (78.0% vs 74.8%, p = 0.39 on 250 val games). Kept as an optional component.
+1. **Rollout planner, no learning yet: done, negative** (section "Planner"): no gain once harm on won games is counted; its lookahead is overconfident about letters not yet seen.
+2. **Learned policy and value (the model).** A small set transformer over the candidate shortlist plus budget and per-target posterior summaries, with a policy head and a P(win) value head. Train it by expert iteration: the policy learns from the planner's search results (not v7's choices), and the value from game outcomes, on train-pool self-play. Then let the network guide the search (prior and leaf values) and iterate. Gate: beats v7-det on val with significance, then a single test-pool run.
+3. **Optional: amortized inference.** A belief network (cipher and target heads, supervised with the true hidden state on cheap trajectories) to warm-start or replace CP-SAT. The claim there would be equal win rate at a fraction of the compute.
+
+Protocol: val for development, test only once per final method, paired seeds, both tracks, the full budget curve, and compute per game.
 
 ### Repository hygiene
 

@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT))
 from mystic_wordle.dictionary import (  # noqa: E402
     DATA_DIR, DEFAULT_DATA, DEFAULT_SPLIT, DEFAULT_SPLIT_SEED, DEFAULT_ZIPF_THRESHOLD, LENGTHS, MANIFEST,
     SPLIT_NAMES, SPLITS_DIR, Dictionary)
-from mystic_wordle.game import DEFAULT_MAX_REJECTIONS, DEFAULT_N_RANGE, default_budget  # noqa: E402
+from mystic_wordle.game import BUDGET_TRACKS, DEFAULT_MAX_REJECTIONS, DEFAULT_N_RANGE  # noqa: E402
 
 
 def sha256(path: Path) -> str:
@@ -57,7 +57,9 @@ def build_manifest(d: Dictionary, pools: dict) -> dict:
             "evaluation_pool": "test",
             "tuning_pool": "val",
         },
-        "game_rules": {"n_targets": list(DEFAULT_N_RANGE), "budget": f"N + {default_budget(0)}",
+        "game_rules": {"n_targets": list(DEFAULT_N_RANGE),
+                       "budget": f"N + {BUDGET_TRACKS['standard']}",
+                       "budget_tracks": {k: f"N + {v}" for k, v in BUDGET_TRACKS.items()},
                        "max_rejections": DEFAULT_MAX_REJECTIONS},
         "counts": {
             "guess_dictionary": {"total": len(d.guesses), "per_length": by_length(d.guesses)},

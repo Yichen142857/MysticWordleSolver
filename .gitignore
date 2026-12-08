@@ -38,3 +38,6 @@ wandb/
 *.npz
 
 # Study results (results/budget*/) are small and stay tracked.
+
+# Slurm job files (cluster-specific; kept in the project root)
+*.slurm

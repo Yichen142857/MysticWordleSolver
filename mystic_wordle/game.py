@@ -16,10 +16,17 @@ DEFAULT_N_RANGE = (4, 8)
 DEFAULT_MAX_REJECTIONS = 20  # README §9 open item (suggested value)
 
 
-def default_budget(n: int) -> int:
-    """B(N) = N + 16, set by the budget study (README §10): the exact-constraint
-    solver wins about 84% of games at this budget, similarly for every N."""
-    return n + 16
+# Budget tracks: B(N) = N + e (README §2).
+#   standard: N + 16, set by the budget study (exact solver: 84% at 10 s per turn,
+#             about 97% for v7).
+#   hard:     N + 12, chosen on 2026-12-03 on the val pool from the v7 solver alone
+#             (about 69% estimated), before any model was trained or tuned against it.
+BUDGET_TRACKS = {"standard": 16, "hard": 12}
+
+
+def default_budget(n: int, track: str = "standard") -> int:
+    """B(N) for a budget track (default: the standard track, N + 16)."""
+    return n + BUDGET_TRACKS[track]
 
 
 @dataclass(frozen=True)
