@@ -137,7 +137,7 @@ The core difficulty is cipher inference. Track it separately from target identif
 
 ## 10. Code
 
-Status: plan steps 1–6 are done: spec, data (final and frozen), environment, solvability and budget study, algorithmic baselines, and the learned model. The game's budget is B = N + 16 (standard track), plus a hard track at N + 12 where v7-det wins 74.8% (250 val games). The tests pass (112). The next step is a model that beats v7 on the hard track (plan at the end of this section). On 2026-12-03 the exact solver got three opt-in fixes (v7) and now wins about 97% on val and test (two runs pooled), up from 90%. Results and next steps are below.
+Status: plan steps 1–6 are done: spec, data (final and frozen), environment, solvability and budget study, algorithmic baselines, and the learned model. The game's budget is B = N + 16 (standard track), plus a hard track at N + 12 where v7-det wins 74.8% (250 val games). The tests pass (148). **On the hard track the learned model privrank beats v7-det: 82.0% vs 74.8% on 250 test games (sign test p = 0.027), 80.8% vs 75.7% on 750 val and test games pooled (p = 0.007)** (section "privrank"). The next step is privrank v2 (end of this section). On 2026-12-03 the exact solver got three opt-in fixes (v7) and now wins about 97% on val and test (two runs pooled), up from 90%. Results and next steps are below.
 
 ```
 data/
@@ -161,6 +161,10 @@ scripts/
   train_bc.py             trains the plain behavioral clone on exact-solver demos
   train_rerank.py         trains the candidate reranker on exact-solver demos (recorded with full_candidates)
   train_rl.py             REINFORCE (RLOO) fine-tune of the reranker on endgame turns
+  label_probes.py         privileged labels for every candidate of recorded v7 probe turns (privrank)
+  train_privrank.py       trains privrank's value network and runs its offline gate
+  privrank_report.py      paired report of privrank vs its control (wins, overrides, coverage)
+  run_privrank.sh         submits the whole privrank chain on PACE (pr_*.slurm)
 mystic_wordle/
   scoring.py    score(guess, ciphered_target) -> Feedback(green, yellow)
   cipher.py     Cipher, CipherSampler (modes: random / identity / fixed)
@@ -173,12 +177,16 @@ mystic_wordle/
     exact.py    CP-SAT game model, ExactSolver, alternative_exists (identifiability)
   clone.py      plain behavioral clone: letter-feature word encoder + GRU over turns (needs torch)
   rerank.py     RerankAgent: exact-solver belief + learned pick among its candidates (needs torch)
+  privileged.py privileged probe labels (uses the hidden truth; training only) and play-time probe features
+  privrank.py   PrivRankAgent: v7-det + value network over its candidates on pre-complete probe turns (needs torch)
 tests/          pytest suite (section 6, plus kernel-vs-reference, agent and learned-model tests)
 results/
   budget20/     B = N + 20 study: 20 games per N, exact + particle, identifiability checks
   budget16/     B = N + 16 confirmation: 50 games per N, exact solver
   val-*.jsonl, test-*.jsonl     learned-model comparison runs (exact, rerank, bc, RL), 25 s CP-SAT
   val-summary-2026-11-30.md, test-summary-2026-12-01.md, rl-summary-2026-12-01.md   their tables
+  alloc/        compute-allocation val runs (v7-det, learned, schedule), PACE
+  privrank/     privrank demos, labels and val/test runs with their controls, PACE
 ```
 
 Checkpoints (`checkpoints/`) and demonstrations (`results/demos/`) are git-ignored and are not in the repository.
@@ -444,7 +452,7 @@ No run-to-run difference is significant. Over all 1,000 games each, v7 wins 96.9
 
 At N + 12 the per-N range is 51–80%, with small N hardest. A direct v7 run at N + 12 confirms the estimate (commands below).
 
-**Fixed-work budgets.** v7's CP-SAT limits are wall-clock seconds, so the same games give 95.6–98.0% from run to run, and results shift between machines. With `cp_det` set, each turn's CP-SAT budget is counted in CP-SAT deterministic time, a machine-independent work count, instead (`boost_det` adds the boost). With one worker and fixed seeds, a game is then played identically on any machine; `tests/test_exact.py` checks this. `scripts/calibrate_cpsat.py` converts v7's 25 s / 60 s into work units on the calibration machine, measured with as many parallel games as the real runs use:
+**Fixed-work budgets.** v7's CP-SAT limits are wall-clock seconds, so the same games give 95.6–98.0% from run to run, and results shift between machines. With `cp_det` set, each turn's CP-SAT budget is counted in CP-SAT deterministic time, a machine-independent work count, instead (`boost_det` adds the boost). With one worker and fixed seeds, a game is then played identically on the same platform; `tests/test_exact.py` checks this. **Correction (2026-12-11): not across platforms.** The MacBook and PACE v7-det runs of the same 250 hard-track val games share 0 identical guess sequences (most split at guess 4–6), and each wins 43–45 games the other loses. Two v7-det runs on PACE differ in only 6 of 250 outcomes. Compare runs only within one platform. `scripts/calibrate_cpsat.py` converts v7's 25 s / 60 s into work units on the calibration machine, measured with as many parallel games as the real runs use:
 - MacBook (M-series, 8 cores, 4 workers): 2.21 units per second, so 25 s → 55.3 units and the 35 s boost → 77.4 units;
 - this repo's CI sandbox: about 1.3 units per second.
 
@@ -646,9 +654,108 @@ Partial mode fails because the predictor's first letter choices are rarely right
 2. `sbatch bench_guide.slurm`: real val states where v7-det had no consistent decoder, at v7's budget (132.7 units). Plain vs untrained vs trained guide, both modes. Gate: the trained guide finds decoders in clearly more states than plain CP-SAT, paired on the same states.
 3. Only if the gate passes: `sbatch --export=ALL,AGENT=exact eval_guided.slurm` and `sbatch --export=ALL,AGENT=guided eval_guided.slurm` (250 val games each, same machine, so pairing is exact until the guide first acts), then `compare_runs.py`. Then test.
 
+**PACE results (2026-12-10).** Training (20,000 steps, about 0.19 s per step on one L40S) converged by step 19,000. Held-out generated games:
+
+| letters fixed | top-1 untrained → trained | top-3 untrained → trained |
+|---|---|---|
+| 0% | 17.6% → 22.9% | 33.0% → 36.9% |
+| 25% | 22.5% → 29.5% | 40.7% → 46.3% |
+| 50% | 32.3% → 41.7% | 53.6% → 61.0% |
+| 75% | 51.9% → 58.3% | 75.3% → 79.6% |
+
+Gate, 120 real val turns where v7-det ended with no consistent decoder, CP-SAT budget 132.7 units each:
+
+| method | found a consistent decoder | true decoder | found only by method | only by plain |
+|---|---|---|---|---|
+| plain CP-SAT | 26/120 | 0 | | |
+| untrained guide, hint | 22/120 | 0 | 10 | 14 |
+| untrained guide, partial | 6/120 | 0 | 2 | 22 |
+| trained guide, hint | 25/120 | 0 | 11 | 12 |
+| trained guide, partial | 5/120 | 0 | 0 | 21 |
+
+The gate fails: the hint mode is a coin flip against plain CP-SAT, and partial mode is clearly worse. No method ever finds the true decoder in these states. What CP-SAT finds there is a wrong decoder that happens to fit the feedback so far, which caps what any guidance could win back. The paired 250-game runs (step 3) were not started.
+
+Two possible causes, each with a tool (2026-12-10):
+- **Use.** Partial mode fixed half the letters whatever their confidence; one wrong letter dooms the partial decoder. New `confident` mode (`search.confident_partial`): fix only letters the guide gives probability ≥ tau, re-predict after each round of fixes, let CP-SAT complete them, and fall back to a hint. `bench_guide.slurm` now runs it (TAU, GUIDE variables).
+- **Distribution shift.** The guide learned on generated games; v7's hard states may look different. `scripts/guide_diagnostics.py` (`diag_guide.slurm`, about 15 minutes) measures accuracy on real no-decoder val turns at 0/25/50% fixed, calibration, and how often every letter the cascade fixes is right. A 6-state local smoke test suggests a large gap: 7.9% top-1 with nothing fixed on real turns, against 17.6% on generated games. `train_guide.py` can now fine-tune on replayed train-split v7 turns (`--init`, `--real-train`, `--real-val`; `finetune_guide.slurm`) and choose the model by NLL on real val turns.
+
+Decision rule: run the diagnostic first. Confident mode is worth benchmarking only at a tau where nearly every state's fixed letters are all right (the cascade line of the diagnostic). Fine-tuning is worth it only if real-state accuracy is far below generated. If the fine-tuned guide still does not beat plain CP-SAT on the bench, direction 1 stops there.
+
+**Result: direction 1 closed, negative (2026-12-10).** Fine-tuning (10,000 steps from guide-v1, half of each batch from replayed train-split v7 turns, 0.19 s per step) did not move accuracy on real val no-decoder turns. Top-1 on open letters, guide-v1 → guide-v2:
+
+| letters fixed | generated games | real no-decoder val turns |
+|---|---|---|
+| 0% | 22.2% → 22.1% | 8.6% → 8.4% |
+| 25% | 31.8% → 32.2% | 12.9% → 12.7% |
+| 50% | 47.4% → 47.7% | 29.1% → 30.3% |
+
+The states where v7 needs help are far harder than generated games, and the network cannot learn them even with real examples. On those states the guide is almost never confident. Confident mode fixed letters in only 1–2 of 120 states, at tau 0.9 and 0.8, and in each of them at least one fixed letter was wrong, so it behaved as hint mode. Final gate, same 120 states and budget:
+
+| method | found a consistent decoder | true decoder | found only by method | only by plain |
+|---|---|---|---|---|
+| plain CP-SAT | 26/120 | 0 | | |
+| guide-v1, confident 0.9 | 25/120 | 0 | 11 | 12 |
+| guide-v2, confident 0.9 (and 0.8) | 29/120 | 0 | 12 | 9 |
+
+guide-v2 is +3 states with sign-test p = 0.66, which is noise. Even a real +3 would hardly matter: no method ever recovers the true decoder in these states, and they are a small share of turns, so the expected effect on the 250-game win rate is under one game. The paired full runs were not started. Direction 1 is the fifth learned approach that does not beat v7-det, after behavior cloning, calibration (not significant), the rollout planner and the one-pass mapping model. The common cause: the cipher is pinned down by the joint dictionary constraint, which exact search extracts and the learned predictors tried here do not, least of all in the states where search itself struggles.
+
+### Compute allocation (implemented 2026-12-10)
+
+Idea: v7-det gives CP-SAT the same budget (55.3 units) on every turn, plus 77.4 on turns with no consistent decoder. More compute wins more games (84% → 90% → 97% as per-turn budgets grew), but many turns would make the same decision with a fraction of the budget. A controller that moves budget from those turns to the turns where it changes the decision could beat v7-det **at equal total compute**. It works with v7's search instead of replacing it. Code: `mystic_wordle/baselines/alloc.py` (agent `alloc`), `scripts/alloc_data.py`, `scripts/fit_alloc.py`, `tests/test_alloc.py`, and three CPU Slurm files (`cpu-small`).
+
+1. **Counterfactual data** (`alloc_data.py`). 200 train-split games played by v7-det (hard track). At 35% of turns the solver is forked before it acts, and the same turn is replayed with 0.25× and 4× v7's budget, from the same state with the same random numbers. Recorded per turn: features known before the search (turn, slack, unsolved targets, consistent decoders at the start, the previous turn's work and outcome, letters used) and, per budget, the guess, the work used and whether the guess is a true target.
+2. **Controller** (`fit_alloc.py`). A logistic model predicts P(the low budget's guess differs from the high budget's). A turn gets the low budget if p < t_lo, the high one if p ≥ t_hi, and v7's otherwise. The thresholds maximize how often the chosen budget's guess equals the high budget's, subject to mean work per turn ≤ v7-det's. A hand-made schedule (low budget for the first k0 guesses, high once slack ≤ s0) is fitted the same way as an ablation. Held-out (by game) numbers are printed: this is the **offline gate**.
+3. **Budget guard** (in play). Each game banks what it saved relative to v7-det's mean work per turn; a turn may take the high budget only if the bank covers the extra cost. `compare_runs.py` now prints the CP-SAT work per game of both runs, so equal compute is checked, not assumed.
+4. **Paired val runs** (`eval_alloc.slurm`, one array task per N, 50 games each): v7-det, learned and schedule, all on PACE so the pairing is on the same machine.
+
+With no recorded features, `AllocSolver` plays exactly like v7-det (tested); the hook in `ExactSolver` is a no-op for v7.
+
+Decision rules: if the learned policy's held-out agreement is not clearly above v7-det's at equal work (offline gate), expect no gain. The result that counts is the paired val run: learned vs v7-det wins, sign test, and CP-SAT work per game B/A at or below about 1.0. The learned controller is worth more than a hand-made rule only if it also beats the schedule.
+
+**Result (PACE, 250 hard-track val games each): negative.**
+
+| Run | Wins | CP-SAT work per game | Games only this run won / only v7-det won | Sign test |
+|---|---|---|---|---|
+| v7-det | 189/250 = 75.6% | 941 | | |
+| learned controller | 176/250 = 70.4% | 759 (81%) | 33 / 46 | p = 0.18 |
+| schedule | 186/250 = 74.4% | 749 (80%) | 36 / 39 | p = 0.82 |
+
+The budget guard under-spent, so neither run is at equal compute. The schedule matches v7-det at 80% of its work, but that is not significant either. Not pursued further.
+
+### privrank: a reranker trained on privileged labels (2026-12-11)
+
+**Why.** On the hard track v7 solves almost nothing before its decoder pool is complete (complete at guess 9.7 in won games, 12.3 in lost ones; 0.1 targets solved before that), and after that it wastes only about one guess (0.8 in wins, 1.2 in losses). The reranker, RL, calibration, planner and allocation all acted mostly on decisions or late turns, where at most about one guess is recoverable, and the reranker was trained to copy v7, so it could at best tie it. In the middle game v7 picks probes from a thin pool: median 1 consistent decoder at turns 7–9, none on 25–39% of turns 6–10.
+
+**What.** `mystic_wordle/privrank.py` keeps v7's inference and candidate list (top-32 probes plus top-32 hypothesised words, `full_candidates`) and replaces v7's pick on probe turns before complete coverage when a value network predicts a better candidate by more than a margin. Everywhere else it plays v7's guess, and with margin = inf it plays exactly like the control (tested).
+
+**Label** (`mystic_wordle/privileged.py`, computed by code from the hidden truth of training games): after the candidate's true feedback, log of the posterior mass of (a) the true decoder and its 325 one-swap variants and (b) other consistent decoders that CP-SAT finds at that state when the truth is cut from the model (30 units of work, unused letters averaged over 4 random completions). Each decoder weighs prod_i (consistent words for target i), v7's own particle weight. Target = label − 2.08 × solves (v7's exchange rate, 3 bits per solve); lower is better. The network sees only play-time features: rerank.py's 25 features plus 6 from the guess history (how many indistinguishable letters the guess separates, new letters, new letter positions, repeats).
+
+**Pipeline (PACE, 13 jobs of 16 CPUs; the embers QOS caps submitted jobs per user):** `bash scripts/run_privrank.sh` submits 300 train-split v7-det games with candidate sets (`pr_demos.slurm`, 4 tasks) → labels (`pr_label.slurm`, 4 tasks) → training and the offline gate (`pr_train.slurm`) → paired val runs of privrank and its control (`pr_eval.slurm`, 2 tasks each, AGENT=privrank / control). The control is v7-det with `full_candidates`, which plays exactly like privrank until its first override. More games: `sbatch --array=2-3 --export=ALL,AGENT=privrank pr_eval.slurm` (games 50–99); test: `SPLIT=test`. Report: `python scripts/privrank_report.py --split val`. A preempted task is resubmitted with `--array=<task>` and resumes (drop a cut-off last line of its file first).
+
+**Labels.** In turns 0–5, candidate labels spread 5–10 nats, with v7's pick often in the middle of the range. From about turn 6 they are flat: even CP-SAT given the truth finds no other consistent decoder, so v7's difficulty there is finding the decoder, not missing information.
+
+**Offline gate (held-out train games, 315 states): passed.** At the margin chosen on dev (0.1 nats), privrank overrides v7 in 178 states. The label of its pick is lower than v7's in 117 states and higher in 53 (sign test p = 1e-6). Mean gain is 0.17 nats per state, against 2.5 nats for an oracle pick.
+
+**Results (hard track, N + 12, PACE; control = v7-det with `full_candidates`, same games and seeds):**
+
+| Games | privrank | control | Games only privrank won / only control won | Sign test |
+|---|---|---|---|---|
+| val, games 0–49 per N (250) | 203 = 81.2% | 191 = 76.4% | 37 / 25 | p = 0.16 |
+| val, games 0–99 per N (500) | 401 = 80.2% | 381 = 76.2% | 74 / 54 | p = 0.09 |
+| **test, games 0–49 per N (250)** | **205 = 82.0%** | **187 = 74.8%** | **39 / 21** | **p = 0.027** |
+| val + test (750) | 606 = 80.8% (77.8–83.5%) | 568 = 75.7% (72.5–78.7%) | 113 / 75 | p = 0.007 |
+
+- The model and margin were fixed before any val or test game, and test was run once, so the test row is a clean result. Val games 50–99 were added for power without changing anything, so pooling is fair.
+- The control matches the earlier PACE v7-det run (75.6%) within 2 games, and all 11 privrank games without an override match the control guess for guess.
+- **By N (val + test):** N = 4 is flat (97/150 vs 100/150). N = 5–8 gain about 7 points (509/600 vs 468/600).
+- **How it acts:** about 5.4 overrides per game, on turns 0–11. It changes the first guess in 77% of games.
+- **Open question:** coverage is not complete any earlier (val 10.53 vs 10.38, test 10.41 vs 10.54), so the gain does not come from finishing inference sooner, as the motivation assumed. Where it does come from (the opening, better-informed commits, other) is not yet analysed.
+- **Compute:** privrank runs v7-det's search unchanged (same per-turn CP-SAT budget) plus a small MLP. Games differ in length, so check work per game with `python scripts/compare_runs.py 'results/privrank/test-control-*.jsonl' 'results/privrank/test-privrank-*.jsonl'`.
+- **Against the 90% target:** not reached. privrank is the first learned model that significantly beats v7-det.
+
 ### Next steps
 
-1. **A model that beats v7-det on the hard track** (plan below). This is the main open item. The calibrated v7 (not significant), the rollout planner (negative) and a first letter-mapping model (weak signal, about 7% top-1) are done. Direction 1 (learned search guidance) is implemented and awaits its PACE runs (section "Direction 1").
+1. **privrank v2** (section "privrank"). v1 beats v7-det on the hard track (82.0% vs 74.8% on test, p = 0.027). Candidates for v2: more training games, leaving N = 4 to v7, and finding out where v1's gain comes from. Evaluate v2 on val, then on new test games (games 50–99 per N, never played) so the test claim stays clean. Done and negative or not significant: the calibrated v7, the rollout planner, the letter-mapping model (about 7% top-1), learned search guidance (Direction 1) and learned compute allocation.
 2. **Ablations (section 9), on both tracks with v7-det:** match-total-only feedback, a fixed cipher across games, per-position colors, varying N and budget. The identity cipher is done for the exact solver and the reranker at N + 16.
 3. **Tighter hard-track numbers:** `scripts/run_hard_track.sh 50 50` (plays only the missing games), on a big machine.
 4. **Write-up (plan step 8).** Report compute per game (deterministic units or wall-clock seconds) next to win rates.
@@ -669,6 +776,7 @@ So the plan keeps v7's exact posterior as the model's input, works on the hard t
 1. **Rollout planner, no learning yet: done, negative** (section "Planner"): no gain once harm on won games is counted; its lookahead is overconfident about letters not yet seen.
 2. **Learned policy and value (the model).** A small set transformer over the candidate shortlist plus budget and per-target posterior summaries, with a policy head and a P(win) value head. Train it by expert iteration: the policy learns from the planner's search results (not v7's choices), and the value from game outcomes, on train-pool self-play. Then let the network guide the search (prior and leaf values) and iterate. Gate: beats v7-det on val with significance, then a single test-pool run.
 3. **Optional: amortized inference.** A belief network (cipher and target heads, supervised with the true hidden state on cheap trajectories) to warm-start or replace CP-SAT. The claim there would be equal win rate at a fraction of the compute.
+4. **Done instead: privrank (2026-12-11).** Rather than expert iteration, a value network over v7's own candidates, trained on labels computed from the hidden truth of training games and acting only on probe turns before complete coverage. It beats v7-det on test (82.0% vs 74.8%, p = 0.027). Section "privrank".
 
 Protocol: val for development, test only once per final method, paired seeds, both tracks, the full budget curve, and compute per game.
 

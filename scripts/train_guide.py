@@ -17,6 +17,19 @@ saved to --ckpt every --ckpt-every steps and on SIGTERM (ask Slurm for it with
 Held-out set: --val-size games per fixed share (0, 25, 50, 75% of active letters),
 generated once with a separate seed. Step 0 evaluates the untrained network
 (the "lmf0" baseline); metrics go to stdout and --log (JSON lines).
+
+Real states (fine-tuning, 2026-12-10). Generated games differ from the states where
+v7 needs help. --real-train replays recorded train-split v7 games (results files
+written with --record-decisions; any game with a target outside the train pool is
+refused) and mixes their turns into training with probability --p-real-state, each
+with a random correct partial decoder. --real-val replays val turns where v7 ended
+with no consistent decoder (as in bench_guide.py) and reports accuracy on them at
+0/25/50% fixed; with --real-val the saved best model is chosen by that NLL.
+--init starts from an earlier model (fine-tuning) instead of the untrained network:
+
+  python scripts/train_guide.py --init models/guide-v1.pt --real-train results/demos/train-hard-v7det.jsonl \
+      --real-val results/hard-track/val-hard-exact-v7det-decisions.jsonl --p-real-state 0.5 \
+      --steps 10000 --ckpt checkpoints/guide-ft.pt --out models/guide-v2.pt
 """
 
 from __future__ import annotations
@@ -36,7 +49,8 @@ import numpy as np  # noqa: E402
 
 from mystic_wordle import Dictionary  # noqa: E402
 from mystic_wordle.guidance.constraints import Lexicon  # noqa: E402
-from mystic_wordle.guidance.examples import FIXED_FRACTIONS, stack, training_example  # noqa: E402
+from mystic_wordle.guidance.examples import FIXED_FRACTIONS, example, random_fixed, stack, training_example  # noqa: E402
+from mystic_wordle.guidance.replay import replay, states_from  # noqa: E402
 from mystic_wordle.mapping.data import GameGenerator, load_guess_lists  # noqa: E402
 
 STOP = {"flag": False}
@@ -51,6 +65,24 @@ def make_gen(args, guess_lists):
     gen = GameGenerator(d, d.target_pool("train"), guess_lists, args.p_real, args.budget_extra,
                         p_right=tuple(args.p_right))
     return gen, Lexicon(sorted(d.targets))
+
+
+def real_states(paths, split, which, limit=None, require_pool=None):
+    """Replayed recorded turns -> list of (feature dict with nothing fixed, true decoder, active letters)."""
+    from mystic_wordle import CipherSampler, TargetSampler, WordleEnv
+    d = Dictionary.load()
+    lex = Lexicon(sorted(d.targets))
+    env = WordleEnv(d, TargetSampler(d.target_pool(split)), CipherSampler("random"), budget_fn=lambda n: 64)
+    out = []
+    for s in states_from(paths, limit, which=which):
+        if require_pool is not None and not set(s["targets"]) <= require_pool:
+            raise ValueError(f"{s['source']}: game n={s['n']} g={s['game']} has targets outside the train pool")
+        rb = replay(env, s)
+        if rb is None:
+            raise ValueError(f"{s['source']}: replay does not reproduce the targets (is it a {split}-split run?)")
+        obs, truth, act = rb
+        out.append((example(obs, lex), truth, act))
+    return out
 
 
 def held_out(args, guess_lists):
@@ -85,6 +117,11 @@ def main():
     ap.add_argument("--ckpt", type=Path, default=ROOT / "checkpoints" / "guide-train.pt")
     ap.add_argument("--out", type=Path, default=ROOT / "models" / "guide-v1.pt")
     ap.add_argument("--log", type=Path, default=ROOT / "logs" / "train_guide.jsonl")
+    ap.add_argument("--real-train", nargs="*", default=[], help="train-split runs with decisions to replay")
+    ap.add_argument("--p-real-state", type=float, default=0.5, help="share of examples from --real-train turns")
+    ap.add_argument("--real-val", nargs="*", default=[], help="val runs with decisions: no-decoder turns as held-out")
+    ap.add_argument("--real-val-limit", type=int, default=200)
+    ap.add_argument("--init", type=Path, default=None, help="start from this model (ignored when resuming)")
     args = ap.parse_args()
 
     import torch
@@ -103,6 +140,12 @@ def main():
     print(f"device {device}; {len(guess_lists)} v7 guess lists; {len(words)} dictionary words", flush=True)
 
     model = LearnedMeanField(words, iters=args.iters, hidden=args.hidden).to(device)
+    if args.init is not None and not args.ckpt.exists():
+        init = torch.load(args.init, map_location=device, weights_only=False)
+        if init["config"]["iters"] != args.iters or init["config"]["hidden"] != args.hidden:
+            raise ValueError(f"--init {args.init} has config {init['config']}; pass matching --iters/--hidden")
+        model.load_state_dict(init["state"])
+        print(f"initialized from {args.init}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 
     def lr_at(s):  # warm-up over 5%, then cosine down to 10%; a function of the step, so resumes may change --steps
@@ -121,6 +164,23 @@ def main():
         print(f"resumed from {args.ckpt} at step {step}", flush=True)
 
     val = held_out(args, guess_lists)
+    real_val = real_states(args.real_val, "val", "nodecoder", args.real_val_limit) if args.real_val else []
+    if args.real_train:
+        n_real = len(real_states(args.real_train, "train", "all", require_pool=set(train_pool)))
+        if n_real == 0:
+            raise ValueError("--real-train: no recorded turns found (were the runs made with --record-decisions?)")
+        print(f"{n_real} real train turns (p {args.p_real_state}); {len(real_val)} real val no-decoder turns", flush=True)
+    rv_rng = np.random.default_rng(20_000 + args.seed)
+    real_val_sets = {}
+    for frac in (0.0, 0.25, 0.5):
+        items, labels = [], []
+        for f, truth, act in real_val:
+            e = dict(f)
+            e["fixed"] = random_fixed(rv_rng, act, truth, frac)
+            items.append(e)
+            labels.append(truth)
+        if items:
+            real_val_sets[frac] = (stack(items), np.stack(labels))
 
     class Games(IterableDataset):
         def __iter__(self):
@@ -128,11 +188,18 @@ def main():
             wid = info.id if info else 0
             gen, lex = make_gen(args, guess_lists)
             rng = np.random.default_rng([args.seed, step, wid])  # new games after a resume
+            real = real_states(args.real_train, "train", "all") if args.real_train else []
             while True:
                 items, labels = [], []
                 for _ in range(args.batch):
                     frac = 0.0 if rng.random() < args.p_zero else None
-                    f, y = training_example(gen, lex, rng, frac)
+                    if real and rng.random() < args.p_real_state:
+                        f0, truth, act = real[int(rng.integers(len(real)))]
+                        f = dict(f0)
+                        f["fixed"] = random_fixed(rng, act, truth, frac)
+                        y = truth
+                    else:
+                        f, y = training_example(gen, lex, rng, frac)
                     items.append(f)
                     labels.append(y)
                 yield stack(items), np.stack(labels)
@@ -143,8 +210,10 @@ def main():
     def evaluate():
         model.eval()
         out = {}
+        sets = [(f"fixed{int(f * 100)}", v) for f, v in val.items()]
+        sets += [(f"real_fixed{int(f * 100)}", v) for f, v in real_val_sets.items()]
         with torch.no_grad():
-            for frac, (X, y) in val.items():
+            for name, (X, y) in sets:
                 tot = {"nll": 0.0, "top1": 0.0, "top3": 0.0, "letters": 0}
                 for i in range(0, len(y), args.batch):
                     b = to_torch({k: v[i:i + args.batch] for k, v in X.items()}, device)
@@ -152,10 +221,13 @@ def main():
                     for k in ("nll", "top1", "top3"):
                         tot[k] += m[k] * m["letters"]
                     tot["letters"] += m["letters"]
-                out[f"fixed{int(frac * 100)}"] = {k: round(tot[k] / max(tot["letters"], 1), 4)
-                                                  for k in ("nll", "top1", "top3")}
+                out[name] = {k: round(tot[k] / max(tot["letters"], 1), 4) for k in ("nll", "top1", "top3")}
         model.train()
-        out["mean_nll"] = round(float(np.mean([v["nll"] for v in out.values()])), 4)
+        out["mean_nll"] = round(float(np.mean([v["nll"] for k, v in out.items() if not k.startswith("real")])), 4)
+        if real_val_sets:
+            out["real_mean_nll"] = round(float(np.mean([v["nll"] for k, v in out.items()
+                                                        if k.startswith("real") and isinstance(v, dict)])), 4)
+        out["select"] = out.get("real_mean_nll", out["mean_nll"])
         return out
 
     def checkpoint():
@@ -172,7 +244,7 @@ def main():
         print(json.dumps(rec), flush=True)
 
     if step == 0:
-        log({"step": 0, "untrained": evaluate()})
+        log({"step": 0, ("untrained" if args.init is None else "initial"): evaluate()})
     t0, run = time.time(), []
     it = iter(loader)
     model.train()
@@ -199,7 +271,7 @@ def main():
             rec = {"step": step, "train_loss": round(float(np.mean(run)), 4), "held_out": ev,
                    "sec_per_step": round((time.time() - t0) / len(run), 3)}
             run, t0 = [], time.time()
-            if best is None or ev["mean_nll"] < best["mean_nll"]:
+            if best is None or ev["select"] < best.get("select", best["mean_nll"]):
                 best = {**ev, "step": step}
                 args.out.parent.mkdir(parents=True, exist_ok=True)
                 save(model, args.out, {"held_out": ev, "step": step, "args": {k: str(v) for k, v in vars(args).items()}})

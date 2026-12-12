@@ -221,7 +221,7 @@ def test_guided_solver_plays_and_records(small_dict):
     pytest.importorskip("torch")
     from mystic_wordle.baselines.guided import GuidedSolver
     env = WordleEnv(small_dict, budget_fn=lambda k: k + 6)
-    for mode in ("hint", "partial"):
+    for mode in ("hint", "partial", "confident"):
         agent = GuidedSolver(small_dict, preset="v7", cp_det=0.2, boost_det=0.2, n_hypotheses=128, n_probes=200,
                              guide="lmf0", guide_mode=mode, guide_beam=2, guide_branch=2)
         obs, _ = env.reset(5, n=4)
@@ -235,14 +235,30 @@ def test_guided_solver_plays_and_records(small_dict):
                 assert t["guide"]["mode"] == mode and t["guide"]["seconds"] >= 0
 
 
+def test_confident_partial_with_an_oracle_fixes_true_letters(small_dict, games):
+    lex = Lexicon(sorted(small_dict.targets))
+    for obs, cipher, _ in games[:4]:
+        truth = decoder_labels(cipher)
+        r = guided_confident(obs, lex, truth, tau=0.9)
+        act = Constraints(obs, lex).active
+        assert r["fixed"] == act.size and (r["d"][act] == truth[act]).all()
+        r2 = guided_confident(obs, lex, truth, tau=1.01)  # nothing is that confident
+        assert r2["fixed"] == 0 and r2["q0"] is not None
+
+
+def guided_confident(obs, lex, truth, tau):
+    from mystic_wordle.guidance.search import confident_partial
+    return confident_partial(obs, Oracle(truth), lex, tau=tau)
+
+
 def test_bench_states_from_decision_records(tmp_path):
     import sys
     from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-    from bench_guide import states_from
+    from mystic_wordle.guidance.replay import states_from
     row = {"n": 4, "game": 3, "seed": 7, "targets": ["a"] * 4, "guess_list": ["w1", "w2", "w3", "w4"],
            "decisions": [{"support": 0}, {"support": 5}, {"support": 0}, {"support": 0}]}
     f = tmp_path / "r.jsonl"
     f.write_text(json.dumps(row) + "\n")
     st = states_from([f])
     assert [s["k"] for s in st] == [2, 3] and st[0]["guesses"] == ["w1", "w2"]
+    assert [s["k"] for s in states_from([f], which="all")] == [1, 2, 3]

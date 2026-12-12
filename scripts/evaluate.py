@@ -44,10 +44,12 @@ from mystic_wordle.baselines import ConsistentGuesser, ParticleSolver, RandomGue
 from mystic_wordle.baselines.exact import ExactSolver, alternative_exists  # noqa: E402
 from mystic_wordle.baselines.planner import PlannerSolver  # noqa: E402
 from mystic_wordle.baselines.guided import GuidedSolver  # noqa: E402
+from mystic_wordle.baselines.alloc import AllocSolver  # noqa: E402
 from mystic_wordle.baselines.search import WordTable  # noqa: E402
 
 AGENTS = {"random": RandomGuesser, "consistent": ConsistentGuesser, "particle": ParticleSolver,
-          "exact": ExactSolver, "planner": PlannerSolver, "guided": GuidedSolver, "bc": None, "rerank": None}  # bc, rerank: learned agents, imported on use (need torch)
+          "exact": ExactSolver, "planner": PlannerSolver, "guided": GuidedSolver, "alloc": AllocSolver, "bc": None, "rerank": None,
+          "privrank": None}  # bc, rerank, privrank: learned agents, imported on use (need torch)
 SEED_STRIDE = 1_000_003  # seed = seed_base + n * SEED_STRIDE + game index
 
 
@@ -78,6 +80,10 @@ def _init(cfg):
         if name == "rerank":
             from mystic_wordle.rerank import RerankAgent
             agents[name] = RerankAgent(d, **kwargs)
+            continue
+        if name == "privrank":
+            from mystic_wordle.privrank import PrivRankAgent
+            agents[name] = PrivRankAgent(d, **kwargs)
             continue
         agents[name] = AGENTS[name](d, **kwargs)
     _W["agents"] = agents
@@ -293,6 +299,9 @@ def main():
     ap.add_argument("--cipher", choices=["random", "identity"], default="random")
     ap.add_argument("--n", nargs="+", type=int, default=[4, 5, 6, 7, 8])
     ap.add_argument("--games", type=int, default=20, help="games per N")
+    ap.add_argument("--game-start", type=int, default=0,
+                    help="first game index (play games game_start .. game_start + games - 1 of each N; "
+                         "seeds depend only on (N, game index), so slices of one run stay paired)")
     ap.add_argument("--seed-base", type=int, default=0)
     ap.add_argument("--split", default="test", choices=["train", "val", "test"])
     ap.add_argument("--split-seed", type=int, default=0)
@@ -338,7 +347,7 @@ def main():
     out = args.out or ROOT / "results" / f"{time.strftime('%Y%m%d-%H%M%S')}-{args.cipher}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
     # Interleave agents so partial runs stay paired.
-    jobs = [(a, n, g) for n in args.n for g in range(args.games) for a in args.agents]
+    jobs = [(a, n, g) for n in args.n for g in range(args.game_start, args.game_start + args.games) for a in args.agents]
     if args.games_from:
         keep = select_games(args.games_from, args.games_filter, args.games_limit)
         jobs = [j for j in jobs if (j[1], j[2]) in keep]

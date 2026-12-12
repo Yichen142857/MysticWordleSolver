@@ -373,7 +373,7 @@ class ExactSolver(ParticleSolver):
             self._before_search(model, obs)  # hook (no-op here; GuidedSolver seeds decoders)
             det_mode = self.cp_det is not None
             deadline = t0 + (self.wall_cap if det_mode else self.cp_seconds)
-            det_budget = self.cp_det if det_mode else None
+            det_budget = self._turn_det(obs, ok) if det_mode else None  # hook (v7: cp_det every turn)
             boosted = False
             while len(s.D) < self.max_particles or not s.consistent().any():
                 workers = None
@@ -432,6 +432,9 @@ class ExactSolver(ParticleSolver):
         if getattr(self, "_guide_info", None) is not None:
             turn["guide"] = self._guide_info
             self._guide_info = None
+        if getattr(self, "_turn_extra", None):
+            turn.update(self._turn_extra)
+            self._turn_extra = None
         self.stats.append(turn)
 
     # Hooks for subclasses (baselines/guided.py). v7 behavior is unchanged: the random
@@ -442,6 +445,11 @@ class ExactSolver(ParticleSolver):
     def _hint(self, model, h):
         s = self.search
         model.hint(s.D[h], s.T[h])
+
+    def _turn_det(self, obs, ok):
+        """This turn's CP-SAT budget (deterministic units) before any boost; `ok` = consistent
+        particles at the start of the turn, after repair. v7-det: the same cp_det every turn."""
+        return self.cp_det
 
     def _well_supported(self):
         # With complete coverage the posterior support is known, so trust it.

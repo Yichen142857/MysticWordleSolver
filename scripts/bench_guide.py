@@ -13,6 +13,9 @@ CP-SAT deterministic budget (--det, default 132.7 = v7-det's cp_det + boost_det)
   hint:    CP-SAT started from the guide's most likely decoder;
   partial: the guide's beam fixes --frac of the active letters, CP-SAT completes the
            partial decoders best first within the same budget.
+  confident: fix only letters the guide gives probability >= --tau, re-predicting after
+           each round of fixes (search.confident_partial); CP-SAT completes them with
+           --conf-share of the budget, then falls back to a hint with the rest.
 
 Recorded per state and method: found (a consistent decoder), true (it equals the
 true decoder on the active letters), CP-SAT work used, guide seconds. The summary
@@ -43,23 +46,7 @@ from mystic_wordle import CipherSampler, Dictionary, TargetSampler, WordleEnv  #
 _W = {}
 
 
-def states_from(paths, limit=None, min_turn=1):
-    out = []
-    for path in paths:
-        for line in Path(path).read_text().splitlines():
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            if "error" in r or not r.get("decisions"):
-                continue
-            for k, dec in enumerate(r["decisions"]):
-                if k >= min_turn and dec and dec.get("support") == 0:
-                    out.append({"source": Path(path).name, "n": r["n"], "game": r["game"], "seed": r["seed"],
-                                "k": k, "guesses": r["guess_list"][:k], "targets": r["targets"]})
-    if limit is not None and len(out) > limit:
-        idx = np.linspace(0, len(out) - 1, limit).round().astype(int)
-        out = [out[i] for i in sorted(set(idx))]
-    return out
+from mystic_wordle.guidance.replay import key, replay, states_from  # noqa: E402,F401
 
 
 def _init(cfg):
@@ -87,14 +74,12 @@ def _model(obs):
 def _run(state):
     from mystic_wordle.guidance.search import guided_search
     from mystic_wordle.mapping.data import assign, decoder_labels
+    from mystic_wordle.guidance.search import confident_partial
     cfg, env = _W["cfg"], _W["env"]
-    obs, _ = env.reset(state["seed"], n=state["n"])
-    if list(env.state.targets) != list(state["targets"]):
-        return {**state, "error": "replay targets differ (wrong --split?)"}
-    for g in state["guesses"]:
-        obs, *_ = env.step(g)
-    truth = decoder_labels(env.state.cipher)
-    act = np.array(sorted({ord(c) - 97 for g in state["guesses"] for c in g}))
+    rb = replay(env, state)
+    if rb is None:
+        return {**{k: state[k] for k in ("source", "n", "game", "k")}, "error": "replay targets differ (wrong --split?)"}
+    obs, truth, act = rb
     det = cfg["det"]
 
     def res(st, d, model, t0, extra=None):
@@ -104,16 +89,32 @@ def _run(state):
 
     out = {k: state[k] for k in ("source", "n", "game", "k")}
     out["active"] = int(act.size)
-    t0 = time.time()
-    s, m = _model(obs)
-    m.hint(s.D[0], s.T[0])
-    st, d, _ = m.solve(cfg["wall"], 0, det=det)
-    out["plain"] = res(st, d, m, t0)
+    if not cfg["no_plain"]:
+        t0 = time.time()
+        s, m = _model(obs)
+        m.hint(s.D[0], s.T[0])
+        st, d, _ = m.solve(cfg["wall"], 0, det=det)
+        out["plain"] = res(st, d, m, t0)
     for g, pred in _W["preds"].items():
         for mode in cfg["modes"]:
             t0 = time.time()
             s, m = _model(obs)
-            if mode == "hint":
+            if mode == "confident":
+                r = confident_partial(obs, pred, _W["lex"], tau=cfg["tau"])
+                mask = np.zeros(26, dtype=bool)
+                mask[act] = True
+                tg = time.time() - t0
+                fixed = [x for x in act if r["d"][x] >= 0]
+                st, d = "timeout", None
+                if fixed:
+                    st, d, _ = m.solve_partial(r["d"], cfg["wall"], 0, det=det * cfg["conf_share"])
+                if st != "found":  # fall back to a hint with the rest of the budget
+                    m.hint_decoder(assign(r["q0"], mask))
+                    st, d, _ = m.solve(cfg["wall"], 0, det=max(det - m.det_used, 1e-3))
+                out[f"{g}|confident{cfg['tau']}"] = res(st, d, m, t0, {
+                    "guide_seconds": round(tg, 3), "fixed": len(fixed),
+                    "fixed_right": bool(fixed) and all(r["d"][x] == truth[x] for x in fixed)})
+            elif mode == "hint":
                 q = pred.predict(obs, [np.full(26, -1, dtype=np.int64)])[0]
                 mask = np.zeros(26, dtype=bool)
                 mask[act] = True
@@ -139,10 +140,19 @@ def _run(state):
 
 
 def summarize(paths):
-    rows = [json.loads(line) for p in paths for line in Path(p).read_text().splitlines() if line.strip()]
-    rows = [r for r in rows if "error" not in r]
+    """Merge rows of the same state across files (e.g. plain from one run, new modes from another)."""
+    merged = {}
+    for p in paths:
+        for line in Path(p).read_text().splitlines():
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            if "error" in r:
+                continue
+            merged.setdefault(key(r), {}).update(r)
+    rows = [r for r in merged.values() if "plain" in r]
     if not rows:
-        print("no rows")
+        print("no rows with a plain result")
         return
     methods = sorted({k for r in rows for k in r if isinstance(r[k], dict)}, key=lambda m: (m != "plain", m))
     print(f"{len(rows)} states (v7-det had no consistent decoder after its turn)\n")
@@ -157,6 +167,13 @@ def summarize(paths):
         a = sum(r[mth]["found"] and not r["plain"]["found"] for r in rs)
         b = sum(r["plain"]["found"] and not r[mth]["found"] for r in rs)
         print(f"| {mth} | {f}/{len(rs)} | {tr}/{len(rs)} | {cd:.1f} | {gs:.2f} | {a} | {b} |")
+    for mth in methods:
+        rs = [r for r in rows if mth in r and "fixed" in r[mth]]
+        if rs:
+            fx = [r[mth]["fixed"] for r in rs]
+            ok = sum(r[mth]["fixed_right"] for r in rs if r[mth]["fixed"])
+            print(f"{mth}: letters fixed per state {np.mean(fx):.1f}; states with fixes {sum(x > 0 for x in fx)}, "
+                  f"all fixed letters right in {ok}")
 
 
 def main():
@@ -164,7 +181,11 @@ def main():
     ap.add_argument("--runs", nargs="+", default=[str(ROOT / "results/hard-track/val-hard-exact-v7det-decisions.jsonl")])
     ap.add_argument("--split", default="val")
     ap.add_argument("--guides", nargs="+", default=["lmf0"], help="meanfield, lmf0 (untrained network) or a .pt file")
-    ap.add_argument("--modes", nargs="+", default=["hint", "partial"], choices=["hint", "partial"])
+    ap.add_argument("--modes", nargs="+", default=["hint", "partial"], choices=["hint", "partial", "confident"])
+    ap.add_argument("--tau", type=float, default=0.9, help="confident mode: fix letters at or above this probability")
+    ap.add_argument("--conf-share", type=float, default=0.5,
+                    help="confident mode: share of the budget for completing the fixed letters (rest: hint)")
+    ap.add_argument("--no-plain", action="store_true", help="skip plain CP-SAT (already in another --out file)")
     ap.add_argument("--det", type=float, default=132.7)
     ap.add_argument("--wall", type=float, default=900.0, help="wall-clock safety cap per CP-SAT call (s)")
     ap.add_argument("--beam", type=int, default=8)
@@ -183,11 +204,12 @@ def main():
     states = states_from(args.runs, args.limit)
     done = set()
     if args.resume and args.out.exists():
-        done = {(r["source"], r["n"], r["game"], r["k"]) for r in map(json.loads, args.out.read_text().splitlines())}
-    todo = [s for s in states if (s["source"], s["n"], s["game"], s["k"]) not in done]
+        done = {key(r) for r in map(json.loads, args.out.read_text().splitlines())}
+    todo = [s for s in states if key(s) not in done]
     print(f"{len(states)} states, {len(todo)} to run", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    cfg = {k: getattr(args, k) for k in ("split", "guides", "modes", "det", "wall", "beam", "branch", "frac", "device")}
+    cfg = {k: getattr(args, k) for k in ("split", "guides", "modes", "det", "wall", "beam", "branch", "frac", "device",
+                                         "tau", "conf_share", "no_plain")}
     with Pool(args.workers, initializer=_init, initargs=(cfg,)) as pool, args.out.open("a") as f:
         for i, r in enumerate(pool.imap_unordered(_run, todo), 1):
             f.write(json.dumps(r) + "\n")

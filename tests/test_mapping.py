@@ -103,3 +103,20 @@ def test_model_is_equivariant_over_typed_letters(small_dict):
     with torch.no_grad():
         a, b = model(to_torch(X)), model(to_torch(Y))
     assert torch.allclose(a, b[:, perm], atol=1e-4)
+
+
+def test_meanfield_respects_fixed_letters_and_normalizes(small_dict):
+    pytest.importorskip("torch")
+    from mystic_wordle.mapping.meanfield import Lexicon, infer
+    gen = GameGenerator(small_dict, sorted(small_dict.targets))
+    rng = np.random.default_rng(5)
+    obs, cipher, _ = gen.sample(rng)
+    y = decoder_labels(cipher)
+    act = sorted({ord(ch) - 97 for g, _ in obs["history"] for ch in g})
+    fixed = {act[0]: int(y[act[0]])}
+    q, active = infer(obs, Lexicon(sorted(small_dict.targets)), iters=2, fixed=fixed)
+    assert active == act
+    assert np.allclose(q.sum(1), 1.0, atol=1e-5)
+    assert q[act[0], y[act[0]]] == pytest.approx(1.0)
+    others = [x for x in act if x != act[0]]
+    assert np.allclose(q[others, y[act[0]]], 0.0)

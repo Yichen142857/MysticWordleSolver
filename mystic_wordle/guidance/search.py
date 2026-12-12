@@ -117,3 +117,45 @@ def pick_words(masks, lengths, lex):
                 words[u] = ws[i]
                 break
     return words
+
+
+def confident_partial(obs, predictor, lex, tau=0.9, max_rounds=12):
+    """Fix only confident letters, letting each round's fixes sharpen the next prediction.
+
+    Each round: predict given the letters fixed so far; every open active letter whose most likely
+    free plaintext letter has probability >= tau is fixed to it (most confident first, one-to-one,
+    skipping any that would leave a target without a viable word). Stops when a round adds nothing.
+    -> dict(d=partial decoder (26,), q0=the first prediction (26, 26), rounds, fixed=count)."""
+    C = Constraints(obs, lex)
+    act = C.active
+    d = np.full(A, -1, dtype=np.int64)
+    q0, rounds = None, 0
+    while rounds < max_rounds:
+        q = predictor.predict(obs, [d])[0]
+        rounds += 1
+        if q0 is None:
+            q0 = q
+        used = set(d[d >= 0].tolist())
+        cand = []
+        for x in act:
+            if d[x] >= 0:
+                continue
+            row = q[x].copy()
+            row[list(used)] = 0.0
+            y = int(np.argmax(row))
+            if row[y] >= tau:
+                cand.append((float(row[y]), int(x), y))
+        added = 0
+        for p, x, y in sorted(cand, reverse=True):
+            if y in used:
+                continue
+            d2 = d.copy()
+            d2[x] = y
+            if (C.viable_counts(d2) == 0).any():
+                continue
+            d = d2
+            used.add(y)
+            added += 1
+        if added == 0:
+            break
+    return {"d": d, "q0": q0, "rounds": rounds, "fixed": int((d[act] >= 0).sum()) if act.size else 0}
