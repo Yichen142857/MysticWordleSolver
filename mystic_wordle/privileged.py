@@ -303,3 +303,70 @@ def featurize_priv(cands, ctx, history, kappa: float = 3.0) -> np.ndarray:
     from .rerank import featurize
 
     return np.concatenate([featurize(cands, ctx, kappa=kappa), extra_features(cands, history)], axis=1)
+
+
+# -- v3: features from v7's own decoder pool (play-time, no truth) ------------------------
+
+POOL_DIM = 6
+_LN26, _LN64 = float(np.log(26)), float(np.log(64))
+
+
+def pool_features(search, cands) -> np.ndarray:
+    """[len(cands), POOL_DIM] features of each candidate under v7's current decoder pool.
+
+    The pool is v7's consistent particles, weighted as v7 weights them (all particles,
+    unweighted fallback, when none is consistent). Recorded on every privrank turn
+    (decision["poolfeat"]) and used by v3 checkpoints.
+    0: mean over the guess's distinct letters of the entropy of that letter's decoding / ln 26
+    1: max of those entropies / ln 26
+    2: entropy of the decoded guess across the pool / ln 64 (how much the guess tests the
+       pool's disagreement about the cipher)
+    3: (distinct decodings of the guess - 1) / 63
+    4: no particle is consistent (the pool is v7's inconsistent fallback)
+    5: mean decoding entropy over the letters used so far / ln 26 (state level)"""
+    s = search
+    ok = s.consistent()
+    pool = np.flatnonzero(ok) if ok.any() else np.arange(len(s.D))
+    w = s.weights()[pool] if ok.any() else np.ones(len(pool))
+    w = w / w.sum()
+    D = s.D[pool]  # [P, 26]: typed letter -> plaintext letter
+    ent = np.zeros(26)
+    for x in range(26):
+        m = np.bincount(D[:, x], weights=w, minlength=26)
+        m = m[m > 0]
+        ent[x] = float(-(m * np.log(m)).sum())
+    active = np.asarray(s.active)
+    state = float(ent[active].mean() / _LN26) if active.size else 1.0
+    out = np.zeros((len(cands), POOL_DIM), dtype=np.float32)
+    for r, c in enumerate(cands):
+        idx = np.frombuffer(c[0].encode(), dtype=np.uint8) - 97
+        letters = np.unique(idx)
+        out[r, 0] = ent[letters].mean() / _LN26
+        out[r, 1] = ent[letters].max() / _LN26
+        dec = D[:, idx]
+        _, inv = np.unique(dec, axis=0, return_inverse=True)
+        inv = np.asarray(inv).reshape(-1)
+        mass = np.bincount(inv, weights=w)
+        mass = mass[mass > 0]
+        out[r, 2] = float(-(mass * np.log(mass)).sum()) / _LN64
+        out[r, 3] = (len(mass) - 1) / 63
+        out[r, 4] = float(not ok.any())
+        out[r, 5] = state
+    return out
+
+
+def featurize(cands, ctx, history, poolfeat=None, features: str = "v1", kappa: float = 3.0) -> np.ndarray:
+    """Features for a checkpoint's feature set: "v1" (featurize_priv, v1 and v2) or "v3" (+ pool features)."""
+    x = featurize_priv(cands, ctx, history, kappa=kappa)
+    if features == "v1":
+        return x
+    if features == "v3":
+        if poolfeat is None:
+            raise ValueError("v3 features need the pool features recorded with the decision")
+        return np.concatenate([x, np.asarray(poolfeat, dtype=np.float32).reshape(len(cands), POOL_DIM)], axis=1)
+    raise ValueError(f"unknown feature set {features}")
+
+
+def feature_dim(features: str = "v1") -> int:
+    from .rerank import FEAT_DIM
+    return FEAT_DIM + EXTRA_DIM + (POOL_DIM if features == "v3" else 0)

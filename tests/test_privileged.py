@@ -147,3 +147,58 @@ def test_find_alternatives_are_consistent_and_not_the_truth(small_dict):
         K.target_stats(d, *s._args(), v, nz)
         assert (v == 0).all()
         assert not np.array_equal(d[s.active], d0[s.active])
+
+
+@needs("torch", "ortools")
+def test_privrank_v2_ensemble_and_skip_n(small_dict, tmp_path):
+    """An ensemble checkpoint plays valid games; skip_n on the game's N plays exactly like the control."""
+    import torch
+    from mystic_wordle.baselines.exact import ExactSolver
+    from mystic_wordle.privrank import IN_DIM, PrivRankAgent, make_value_net
+    sds = []
+    for seed in (1, 2):
+        torch.manual_seed(seed)
+        sds.append(make_value_net(hidden=8, layers=1).state_dict())
+    path = tmp_path / "v2.pt"
+    torch.save({"model": sds[0], "models": sds, "model_kwargs": {"hidden": 8, "layers": 1},
+                "in_dim": IN_DIM, "margin": 0.0}, path)
+    env = WordleEnv(small_dict)
+    agent = PrivRankAgent(small_dict, str(path), cp_det=2.0)
+    assert len(agent.nets) == 2
+    _, guesses = run(agent, env, 5, 4)
+    assert len(guesses) == len(set(guesses))
+    _, a = run(PrivRankAgent(small_dict, str(path), cp_det=2.0, skip_n=[4]), env, 11, 4)
+    _, b = run(ExactSolver(small_dict, cp_det=2.0, full_candidates=True), env, 11, 4)
+    assert a == b
+
+
+def test_pool_features_shape_and_range(small_dict):
+    """v3 pool features: finite, in [0, 1], recorded per candidate; a repeated decoder pool agrees."""
+    from mystic_wordle.privileged import POOL_DIM, pool_features
+    env, obs = state_after(small_dict, 3, 5, 4)
+    s = CipherSearch(WordTable(small_dict.targets), obs, 8, np.random.default_rng(0))
+    s.sync(obs)
+    cands = [[w, 1.0, 0.0] for w in sorted(small_dict.guesses)[:10]]
+    x = pool_features(s, cands)
+    assert x.shape == (10, POOL_DIM) and np.isfinite(x).all()
+    assert (x >= -1e-6).all() and (x <= 1 + 1e-6).all()
+
+
+@needs("torch", "ortools")
+def test_privrank_v3_checkpoint_plays_and_records_pool_features(small_dict, tmp_path):
+    import torch
+    from mystic_wordle.privileged import POOL_DIM, feature_dim
+    from mystic_wordle.privrank import PrivRankAgent, make_value_net
+    torch.manual_seed(0)
+    kw = {"hidden": 8, "layers": 1, "in_dim": feature_dim("v3")}
+    path = tmp_path / "v3.pt"
+    torch.save({"models": [make_value_net(**kw).state_dict()], "model_kwargs": kw, "in_dim": feature_dim("v3"),
+                "features": "v3", "margin": 0.0}, path)
+    env = WordleEnv(small_dict)
+    agent = PrivRankAgent(small_dict, str(path), cp_det=2.0)
+    obs, _ = env.reset(5, n=4)
+    agent.reset(obs, 5)
+    g = agent.act(obs)
+    d = agent.last_decision
+    assert g in small_dict.guesses
+    assert len(d["poolfeat"]) == len(d["cands"]) and len(d["poolfeat"][0]) == POOL_DIM

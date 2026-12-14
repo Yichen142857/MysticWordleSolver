@@ -17,6 +17,15 @@ target of the candidate privrank would play with that of v7's own pick:
 
 --require-gate exits with code 3 if the gate fails (after saving the
 checkpoint), so a Slurm job chained with afterok does not start the val run.
+
+--features v3 adds features of v7's own decoder pool (recorded by privrank as
+decision["poolfeat"]; label rows without them are skipped). --loss listnet or
+both adds a list-wise loss (cross-entropy between softmax(-target / tau) and
+softmax(-prediction) over a state's candidates), which puts the weight on
+telling the best candidates apart rather than on every candidate's value.
+
+--ensemble K (v2) trains K networks on the same split with different seeds and
+averages their predictions (for the margin, the gate and in play).
 """
 
 from __future__ import annotations
@@ -34,8 +43,8 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from mystic_wordle.privileged import featurize_priv  # noqa: E402
-from mystic_wordle.privrank import IN_DIM, make_value_net, target_values  # noqa: E402
+from mystic_wordle.privileged import feature_dim, featurize  # noqa: E402
+from mystic_wordle.privrank import make_value_net, target_values  # noqa: E402
 
 MARGINS = [0.0, 0.1, 0.25, 0.5, 1.0, 2.0]
 EPS = 1e-6
@@ -53,15 +62,15 @@ def load(specs):
     return paths, rows
 
 
-def examples(rows, solve_bonus):
-    """-> list of (game key, X [K, IN_DIM], y [K], expert index)."""
+def examples(rows, solve_bonus, features="v1"):
+    """-> list of (game key, X [K, dim], y [K], expert index)."""
     out, skipped = [], 0
     for r in rows:
         words = [c[0] for c in r["cands"]]
-        if r["expert"] not in words or len(words) < 2:
+        if r["expert"] not in words or len(words) < 2 or (features == "v3" and not r.get("poolfeat")):
             skipped += 1
             continue
-        X = featurize_priv(r["cands"], r["ctx"], r["hist"])
+        X = featurize(r["cands"], r["ctx"], r["hist"], poolfeat=r.get("poolfeat"), features=features)
         y = target_values(r["lab"], solve_bonus).astype(np.float32)
         out.append(((r["src"], r["n"], r["game"]), X, y, words.index(r["expert"])))
     return out, skipped
@@ -69,7 +78,7 @@ def examples(rows, solve_bonus):
 
 def collate(batch):
     K = max(b[1].shape[0] for b in batch)
-    x = np.zeros((len(batch), K, IN_DIM), dtype=np.float32)
+    x = np.zeros((len(batch), K, batch[0][1].shape[1]), dtype=np.float32)
     y = np.zeros((len(batch), K), dtype=np.float32)
     m = np.zeros((len(batch), K), dtype=bool)
     for i, b in enumerate(batch):
@@ -79,24 +88,70 @@ def collate(batch):
     return torch.from_numpy(x), torch.from_numpy(y), torch.from_numpy(m)
 
 
+LOSS = {"kind": "mse", "tau": 0.5}
+
+
 def mse(net, batch):
+    """The training loss (named for v1): MSE on state-centred targets, list-wise CE, or both (LOSS)."""
     x, y, m = collate(batch)
     pred = net(x)
     pred = pred - (pred * m).sum(1, keepdim=True) / m.sum(1, keepdim=True)  # centre like the target
-    return (((pred - y) ** 2) * m).sum() / m.sum()
+    loss = 0.0
+    if LOSS["kind"] in ("mse", "both"):
+        loss = loss + (((pred - y) ** 2) * m).sum() / m.sum()
+    if LOSS["kind"] in ("listnet", "both"):
+        neg = torch.finfo(pred.dtype).min / 4
+        t = torch.softmax(torch.where(m, -y / LOSS["tau"], torch.full_like(y, neg)), dim=1)
+        lp = torch.log_softmax(torch.where(m, -pred, torch.full_like(pred, neg)), dim=1)
+        loss = loss + (-(t * lp) * m).sum() / m.shape[0]
+    return loss
 
 
-def predict(net, ex):
-    net.eval()
+def predict(nets, ex):
+    """Mean prediction of one network or a list of networks, per state."""
+    nets = nets if isinstance(nets, list) else [nets]
+    for n in nets:
+        n.eval()
     out = []
     with torch.no_grad():
         for s in range(0, len(ex), 256):
             b = ex[s:s + 256]
             x, _, _ = collate(b)
-            p = net(x).numpy()
+            p = torch.stack([n(x) for n in nets]).mean(0).numpy()
             out += [p[i, :e[1].shape[0]] for i, e in enumerate(b)]
-    net.train()
+    for n in nets:
+        n.train()
     return out
+
+
+def train_one(train, dev, args, seed, kw):
+    """One network, early-stopped on dev MSE. -> (net, best epoch, best dev mse)."""
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    net = make_value_net(**kw)
+    opt = torch.optim.Adam(net.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    best, best_state, best_ep = None, None, 0
+    for ep in range(1, args.epochs + 1):
+        perm = rng.permutation(len(train))
+        tot = 0.0
+        for s in range(0, len(perm), args.batch):
+            b = [train[i] for i in perm[s:s + args.batch]]
+            loss = mse(net, b)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            tot += loss.item() * len(b)
+        with torch.no_grad():
+            dl = sum(mse(net, dev[s:s + 256]).item() * len(dev[s:s + 256]) for s in range(0, len(dev), 256))
+        dl /= max(len(dev), 1)
+        d0 = gate_stats(dev, predict(net, dev), 0.0)
+        print(f"[net seed {seed}] epoch {ep:3d}  train mse {tot / len(train):.4f}  dev mse {dl:.4f}  dev mean "
+              f"delta {d0['mean_delta']:+.3f} (better {d0['better']} / worse {d0['worse']})", flush=True)
+        if best is None or dl < best:
+            best, best_ep = dl, ep
+            best_state = {k: v.clone() for k, v in net.state_dict().items()}
+    net.load_state_dict(best_state)
+    return net, best_ep, best
 
 
 def sign_test(a, b):
@@ -144,13 +199,18 @@ def main():
     ap.add_argument("--dev", type=float, default=0.1, help="fraction of games for epoch and margin choice")
     ap.add_argument("--gate", type=float, default=0.1, help="fraction of games for the final offline gate")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--ensemble", type=int, default=1, help="networks to train and average (v2: 5)")
+    ap.add_argument("--features", choices=["v1", "v3"], default="v1", help="v3: + v7 pool features")
+    ap.add_argument("--loss", choices=["mse", "listnet", "both"], default="mse")
+    ap.add_argument("--tau", type=float, default=0.5, help="list-wise target temperature (nats)")
     ap.add_argument("--require-gate", action="store_true", help="exit 3 if the offline gate fails")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
 
     paths, rows = load(args.labels)
-    ex, skipped = examples(rows, args.solve_bonus)
+    LOSS.update(kind=args.loss, tau=args.tau)
+    ex, skipped = examples(rows, args.solve_bonus, args.features)
     if not ex:
         raise SystemExit("no labelled states")
     keys = sorted({e[0] for e in ex})
@@ -168,39 +228,22 @@ def main():
     if not train:
         raise SystemExit("no training states")
 
-    kw = {"hidden": args.hidden, "layers": args.layers}
-    net = make_value_net(**kw)
-    opt = torch.optim.Adam(net.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    best, best_state, best_ep = None, None, 0
-    for ep in range(1, args.epochs + 1):
-        perm = rng.permutation(len(train))
-        tot = 0.0
-        for s in range(0, len(perm), args.batch):
-            b = [train[i] for i in perm[s:s + args.batch]]
-            loss = mse(net, b)
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
-            tot += loss.item() * len(b)
-        with torch.no_grad():
-            dl = sum(mse(net, dev[s:s + 256]).item() * len(dev[s:s + 256]) for s in range(0, len(dev), 256))
-        dl /= max(len(dev), 1)
-        d0 = gate_stats(dev, predict(net, dev), 0.0)
-        print(f"epoch {ep:3d}  train mse {tot / len(train):.4f}  dev mse {dl:.4f}  dev mean delta "
-              f"{d0['mean_delta']:+.3f} (better {d0['better']} / worse {d0['worse']})", flush=True)
-        if best is None or dl < best:
-            best, best_ep = dl, ep
-            best_state = {k: v.clone() for k, v in net.state_dict().items()}
-    net.load_state_dict(best_state)
+    kw = {"hidden": args.hidden, "layers": args.layers, "in_dim": feature_dim(args.features)}
+    nets, eps = [], []
+    for i in range(args.ensemble):
+        net, best_ep, best = train_one(train, dev, args, args.seed + 1000 * i, kw)
+        nets.append(net)
+        eps.append(best_ep)
+        print(f"net {i + 1}/{args.ensemble}: best epoch {best_ep} (dev mse {best:.4f})", flush=True)
 
-    print(f"\nbest epoch {best_ep} (dev mse {best:.4f}). Override margin on dev:")
-    dev_p = predict(net, dev)
+    print(f"\n{len(nets)} network(s), best epochs {eps}. Override margin on dev (mean prediction):")
+    dev_p = predict(nets, dev)
     dev_stats = [gate_stats(dev, dev_p, m) for m in MARGINS]
     for s in dev_stats:
         print("  " + fmt(s))
     margin = min(dev_stats, key=lambda s: s["mean_delta"])["margin"]
 
-    gate_p = predict(net, gate)
+    gate_p = predict(nets, gate)
     g = gate_stats(gate, gate_p, margin)
     passed = g["mean_delta"] < 0 and g["better"] > g["worse"] and g["p"] < 0.05
     print(f"\nGATE (held-out games, margin {margin}): {fmt(g)}")
@@ -208,8 +251,10 @@ def main():
           "(mean delta < 0, more states better than worse, sign test p < 0.05)")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"model": net.state_dict(), "model_kwargs": kw, "in_dim": IN_DIM, "margin": margin,
-                "solve_bonus": args.solve_bonus, "epoch": best_ep, "dev": dev_stats, "gate": g,
+    torch.save({"model": nets[0].state_dict(), "models": [n.state_dict() for n in nets], "model_kwargs": kw,
+                "in_dim": feature_dim(args.features), "features": args.features, "loss": args.loss,
+                "tau": args.tau, "margin": margin, "solve_bonus": args.solve_bonus, "epoch": eps,
+                "dev": dev_stats, "gate": g,
                 "gate_passed": passed, "labels": paths, "states": len(ex)}, args.out)
     print(f"wrote {args.out}")
     if args.require_gate and not passed:

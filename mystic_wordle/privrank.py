@@ -18,6 +18,14 @@ privrank:
   states by scripts/train_privrank.py and stored in the checkpoint).
 
 With margin = inf it plays exactly like ExactSolver(full_candidates=True).
+
+v3 checkpoints ("features": "v3") also use features of v7's own decoder pool
+(privileged.pool_features), which every privrank turn records in
+decision["poolfeat"], so demos played by any privrank carry them.
+
+v2 checkpoints hold an ensemble ("models": several state dicts trained with
+different seeds); their predictions are averaged. `skip_n` leaves the listed
+target counts entirely to v7 (no overrides there).
 """
 
 from __future__ import annotations
@@ -25,7 +33,7 @@ from __future__ import annotations
 import numpy as np
 
 from .baselines.exact import ExactSolver
-from .privileged import EXTRA_DIM, featurize_priv
+from .privileged import EXTRA_DIM, feature_dim, featurize, pool_features
 from .rerank import FEAT_DIM as BASE_DIM
 
 IN_DIM = BASE_DIM + EXTRA_DIM
@@ -37,15 +45,15 @@ def target_values(lab, solve_bonus: float) -> np.ndarray:
     return lab[:, 0] - solve_bonus * lab[:, 4]
 
 
-def make_value_net(hidden: int = 64, layers: int = 2):
-    """Per-candidate MLP: features [B, K, IN_DIM] -> predicted (state-centred) value [B, K]; lower = better."""
+def make_value_net(hidden: int = 64, layers: int = 2, in_dim: int = IN_DIM):
+    """Per-candidate MLP: features [B, K, in_dim] -> predicted (state-centred) value [B, K]; lower = better."""
     import torch
     from torch import nn
 
     class ValueNet(nn.Module):
         def __init__(self):
             super().__init__()
-            mods, d = [], IN_DIM
+            mods, d = [], in_dim
             for _ in range(layers):
                 mods += [nn.Linear(d, hidden), nn.ReLU()]
                 d = hidden
@@ -65,46 +73,59 @@ class PrivRankAgent(ExactSolver):
     margin: override v7 only if its predicted value exceeds the best candidate's by
             more than this (label units, nats). Default: the checkpoint's.
     max_support: act only when v7 has at most this many consistent decoders (None = always).
+    skip_n: target counts N on which it never overrides (plays v7's guess), e.g. [4].
+            Default: the checkpoint's "skip_n" (none for v1).
     """
 
     name = "privrank"
 
-    def __init__(self, dictionary, checkpoint: str, known_cipher=None, margin=None, max_support=None, **kw):
+    def __init__(self, dictionary, checkpoint: str, known_cipher=None, margin=None, max_support=None,
+                 skip_n=None, **kw):
         import torch
 
         kw["full_candidates"] = True
         super().__init__(dictionary, known_cipher, **kw)
         torch.set_num_threads(1)
         ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
-        if ck.get("in_dim", IN_DIM) != IN_DIM:
-            raise ValueError(f"checkpoint expects {ck.get('in_dim')} features, code has {IN_DIM}")
-        self.net = make_value_net(**ck.get("model_kwargs", {}))
-        self.net.load_state_dict(ck["model"])
-        self.net.eval()
+        self.features = ck.get("features", "v1")
+        if ck.get("in_dim", IN_DIM) != feature_dim(self.features):
+            raise ValueError(f"checkpoint expects {ck.get('in_dim')} features, code has {feature_dim(self.features)}")
+        self.nets = []
+        for sd in ck.get("models") or [ck["model"]]:
+            net = make_value_net(**ck.get("model_kwargs", {}))
+            net.load_state_dict(sd)
+            net.eval()
+            self.nets.append(net)
         self.margin = float(ck.get("margin", 0.0) if margin is None else margin)
         self.max_support = max_support
+        self.skip_n = set(ck.get("skip_n", []) if skip_n is None else skip_n)
         self._torch = torch
         self._pr = None
 
     def _candidate_set(self, obs, cand, H, bonus, order, p_solve, unsolved, decision, well):
         out, ctx = super()._candidate_set(obs, cand, H, bonus, order, p_solve, unsolved, decision, well)
-        self._pr = (decision, [h[0] for h in obs["history"]])
+        pf = pool_features(self.search, out)
+        decision["poolfeat"] = np.round(pf, 4).tolist()
+        self._pr = (decision, [h[0] for h in obs["history"]], pf)
         return out, ctx
 
     def _select(self, expert, cands, ctx):
-        decision, history = self._pr
+        decision, history, pf = self._pr
         self._pr = None
         if decision.get("mode") != "probe" or ctx["complete"]:
             return expert
         if self.max_support is not None and ctx["support"] > self.max_support:
             return expert
+        if ctx["n"] in self.skip_n:
+            return expert
         words = [c[0] for c in cands]
         if expert not in words:
             return expert
         torch = self._torch
-        x = featurize_priv(cands, ctx, history, kappa=self.kappa)
+        x = featurize(cands, ctx, history, poolfeat=pf, features=self.features, kappa=self.kappa)
         with torch.no_grad():
-            v = self.net(torch.from_numpy(x)[None])[0].numpy()
+            xt = torch.from_numpy(x)[None]
+            v = torch.stack([net(xt)[0] for net in self.nets]).mean(0).numpy()
         e = words.index(expert)
         j = int(np.argmin(v))
         gap = float(v[e] - v[j])

@@ -34,6 +34,8 @@ checkpoints/
 runs/
 wandb/
 *.pt
+# ...except the privrank checkpoints (30-150 KB) that the README's results depend on
+!models/privrank-v*.pt
 *.ckpt
 *.npz
 

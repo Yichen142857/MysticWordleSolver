@@ -85,6 +85,7 @@ def _label_game(src, r):
             out.append({"src": src, "n": r["n"], "game": r["game"], "seed": r["seed"], "k": k,
                         "hist": G[:k], "cands": dec["cands"], "ctx": dec["ctx"],
                         "expert": dec.get("expert_guess", dec["guess"]), "played": g,
+                        "poolfeat": dec.get("poolfeat"),
                         "state": list(state), "lab": labels, "n_alts": int(len(alts)),
                         "won": r["won"], "seconds": round(time.time() - t0, 2)})
         obs, *_ = env.step(g)
